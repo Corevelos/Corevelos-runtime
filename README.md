@@ -3,7 +3,7 @@
 <h1>Corevelos Runtime</h1>
 
 <p>
-  <strong>Hardware-Isolated MicroVM Sandbox Runtime for Multi-Tenant AI Agents &amp; Cloud PaaS</strong>
+  <strong>Hardware-Isolated VMs Runtime for Multi-Tenant AI Agents &amp; Cloud PaaS</strong>
 </p>
 
 <p>
