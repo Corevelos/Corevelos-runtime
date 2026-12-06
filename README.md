@@ -38,8 +38,7 @@
 
 </div>
 
-> [!TIP]
-> **Support a newly open-sourced project:** If you are exploring hardware-isolated MicroVMs, AI agent sandboxes, or open multi-tenant cloud runtime infrastructure, please consider giving [**Corevelos/Corevelos-runtime a Star on GitHub**](https://github.com/Corevelos/Corevelos-runtime/stargazers). Early stars help independent open-source engineering grow and make this runtime easier for the community to discover!
+> ⭐ **Building with MicroVMs or AI sandboxes? [Star `Corevelos-runtime`](https://github.com/Corevelos/Corevelos-runtime/stargazers)** to support our newly open-sourced runtime and follow upcoming releases.
 
 ---
 
@@ -137,7 +136,6 @@ Contributions, bug reports, security feedback, and architectural discussions are
 
 - Open an issue or feature suggestion in [**GitHub Issues**](https://github.com/Corevelos/Corevelos-runtime/issues).
 - Check [CONTRIBUTING.md](./CONTRIBUTING.md) before submitting a pull request.
-- If this project helps your work or research, [**give `Corevelos-runtime` a Star**](https://github.com/Corevelos/Corevelos-runtime/stargazers) so others can find it too!
 
 ---
 
