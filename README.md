@@ -38,7 +38,7 @@
 
 </div>
 
-> ⭐ **Building with MicroVMs or AI sandboxes? [Star `Corevelos-runtime`](https://github.com/Corevelos/Corevelos-runtime/stargazers)** to support our newly open-sourced runtime and follow upcoming releases.
+> ⭐ **[Star this repo](https://github.com/Corevelos/Corevelos-runtime/stargazers) to show your support**—and help shape the project by [reporting issues](https://github.com/Corevelos/Corevelos-runtime/issues), opening PRs, or [contributing](./CONTRIBUTING.md).
 
 ---
 
