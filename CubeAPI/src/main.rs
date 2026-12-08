@@ -8,6 +8,7 @@ mod cubemaster;
 mod error;
 mod handlers;
 mod logging;
+mod metering;
 mod middleware;
 mod models;
 mod openapi;

@@ -53,6 +53,23 @@ func Init(ctx context.Context) error {
 	return nil
 }
 
+// SetPauseLocked updates the pause_locked flag on a sandbox's shared Redis
+// lifecycle metadata and emits an OpUpdate stream event so CLM immediately
+// blocks auto-resume without waiting for a CubeMaster RPC rejection.
+func SetPauseLocked(ctx context.Context, sandboxID string, locked bool) error {
+	store := getDefaultStore()
+	if store == nil || sandboxID == "" {
+		return nil
+	}
+	meta, err := store.LoadMeta(ctx, sandboxID)
+	if err != nil || meta == nil {
+		return err
+	}
+	meta.PauseLocked = locked
+	store.PublishUpdate(ctx, meta)
+	return nil
+}
+
 // storeTimeoutProvider adapts our *Store to sandbox.TimeoutProvider.
 type storeTimeoutProvider struct {
 	store *Store

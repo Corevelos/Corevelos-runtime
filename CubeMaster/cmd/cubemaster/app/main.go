@@ -73,6 +73,7 @@ func (a *App) Run() {
 
 	a.startWebhooks(ctx, cfg)
 	defer a.webhooks.Shutdown(context.Background())
+	a.startMetering(ctx, cfg)
 
 	telemetryShutdown, telErr := telemetry.Setup(ctx, "")
 	if telErr != nil {

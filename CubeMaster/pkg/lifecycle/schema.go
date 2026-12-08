@@ -88,6 +88,7 @@ type SandboxLifecycleMeta struct {
 	TimeoutSeconds *int `json:"timeout_seconds,omitempty"`
 	AutoPause      bool `json:"auto_pause,omitempty"`
 	AutoResume     bool `json:"auto_resume,omitempty"`
+	PauseLocked    bool `json:"pause_locked,omitempty"`
 	// CreatedAt is unix milliseconds. Sidecars use it as the initial
 	// "last active" baseline before they ever observe a real request.
 	CreatedAt int64 `json:"created_at,omitempty"`

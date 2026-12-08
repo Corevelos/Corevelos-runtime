@@ -158,8 +158,10 @@ local function build_record(event)
         request_id = build_request_id(),
         event      = event or "http_request",
         sandbox = {
-            src_ip    = ngx.var.remote_addr,
-            policy_id = d.policy_id,
+            src_ip     = ngx.var.remote_addr,
+            policy_id  = d.policy_id,
+            sandbox_id = d.sandbox_id or d.policy_id,
+            tenant_id  = d.tenant_id,
         },
         conn = {
             original_dst_ip   = ngx.var.server_addr,
@@ -287,8 +289,10 @@ function _M.write_security_event(reason, decision)
         request_id = build_request_id(),
         event      = "security_event",
         sandbox = {
-            src_ip    = ngx.var.remote_addr,
-            policy_id = d.policy_id,
+            src_ip     = ngx.var.remote_addr,
+            policy_id  = d.policy_id,
+            sandbox_id = d.sandbox_id or d.policy_id,
+            tenant_id  = d.tenant_id,
         },
         conn = {
             original_dst_ip   = ngx.var.server_addr,

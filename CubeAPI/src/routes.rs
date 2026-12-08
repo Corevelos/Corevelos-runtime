@@ -84,6 +84,7 @@ fn build_e2b_router(state: &AppState, auth_configured: bool) -> Router<AppState>
         .merge(build_sandbox_routes(state, auth_configured))
         .merge(build_template_routes(state, auth_configured))
         .merge(build_volume_routes(state, auth_configured))
+        .merge(crate::metering::build_router(state, auth_configured))
 }
 
 /// Routes that need the longer 240 s timeout when surfaced under the e2b

@@ -67,6 +67,7 @@ type GuestWorkloadLatest struct {
 	CPULimitMillicores   *int64
 	Snapshot             *GuestWorkloadSnapshot
 	MemoryCurrentBytes   uint64
+	MemoryPeakBytes      uint64
 	MemoryLimitBytes     uint64
 	MemoryLimitUnlimited bool
 	LastError            string
@@ -537,6 +538,7 @@ func (s *GuestWorkloadSampler) recordReadyEpoch(
 		CPULimitMillicores:   cloneInt64(raw.CPULimitMillicores),
 		Snapshot:             &snapshot,
 		MemoryCurrentBytes:   raw.MemoryCurrentBytes,
+		MemoryPeakBytes:      raw.MemoryPeakBytes,
 		MemoryLimitBytes:     raw.MemoryLimitBytes,
 		MemoryLimitUnlimited: raw.MemoryLimitUnlimited,
 	})
@@ -552,6 +554,7 @@ func (s *GuestWorkloadSampler) recordPending(workload WorkloadRef, epoch *cubebo
 		CumulativeAvailable:  false,
 		CPULimitMillicores:   cloneInt64(raw.CPULimitMillicores),
 		MemoryCurrentBytes:   raw.MemoryCurrentBytes,
+		MemoryPeakBytes:      raw.MemoryPeakBytes,
 		MemoryLimitBytes:     raw.MemoryLimitBytes,
 		MemoryLimitUnlimited: raw.MemoryLimitUnlimited,
 		LastError:            err.Error(),
@@ -564,6 +567,7 @@ func (s *GuestWorkloadSampler) recordUnavailable(workload WorkloadRef, epoch *cu
 		CollectedAt:          raw.Timestamp,
 		Availability:         GuestWorkloadUnavailable,
 		MemoryCurrentBytes:   raw.MemoryCurrentBytes,
+		MemoryPeakBytes:      raw.MemoryPeakBytes,
 		MemoryLimitBytes:     raw.MemoryLimitBytes,
 		MemoryLimitUnlimited: raw.MemoryLimitUnlimited,
 		CPULimitMillicores:   cloneInt64(raw.CPULimitMillicores),

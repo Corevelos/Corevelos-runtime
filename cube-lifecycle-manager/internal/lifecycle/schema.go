@@ -88,6 +88,7 @@ type SandboxLifecycleMeta struct {
 	TimeoutSeconds *int  `json:"timeout_seconds,omitempty"`
 	AutoPause      bool  `json:"auto_pause,omitempty"`
 	AutoResume     bool  `json:"auto_resume,omitempty"`
+	PauseLocked    bool  `json:"pause_locked,omitempty"`
 	CreatedAt      int64 `json:"created_at,omitempty"`
 	EndAt          int64 `json:"end_at,omitempty"`
 }

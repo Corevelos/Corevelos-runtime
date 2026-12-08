@@ -491,7 +491,9 @@ function _M.decide()
         return deny("no_policy_for_sandbox", decision)
     end
 
-    decision.policy_id = p.policy_id
+    decision.policy_id  = p.policy_id
+    decision.sandbox_id = p.sandbox_id or p.policy_id
+    decision.tenant_id  = p.tenant_id
 
     for _, r in ipairs(p.rules or {}) do
         if rule_matches(r.match, ctx, r.action ~= nil and r.action.allow == true) then

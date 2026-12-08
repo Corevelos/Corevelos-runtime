@@ -21,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/recov"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/metering"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/cube"
 	inner "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/inner"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/middleware"
@@ -118,7 +119,9 @@ func (s *internalHttp) registerRoutes() {
 	root.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	notify.RegisterNotifyRoutes(root.Group(notify.NotifyURI()))
-	cube.RegisterCubeRoutes(root.Group(cube.CubeURI()))
+	cubeGroup := root.Group(cube.CubeURI())
+	cube.RegisterCubeRoutes(cubeGroup)
+	metering.RegisterRoutes(cubeGroup, metering.Default)
 	inner.RegisterInnerRoutes(root.Group(inner.InnerURI()))
 }
 

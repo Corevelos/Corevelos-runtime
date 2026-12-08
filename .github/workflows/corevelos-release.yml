@@ -1,0 +1,332 @@
+name: Corevelos Runtime Release
+
+# Dedicated Corevelos fork release pipeline (additive, zero upstream conflicts).
+#
+# Builds:
+#   1. Complete One-Click release bundle (`cube-sandbox-one-click-<version>-amd64.tar.gz`)
+#      containing all compiled Corevelos-runtime binaries (cubemaster, cubelet, cube-api,
+#      cubeops, templatecenter, ops-agent, cube-agent, cube-init, containerd-shim-cube-rs,
+#      cube-runtime, cubestorcli, s3lvol, cubevsmapdump, cube-volume-s3) + embedded
+#      cubedb migrations (including metering plane tables), reusing pinned upstream
+#      TencentCloud/CubeSandbox kernel & guest-image assets from deploy/release-assets.yaml.
+#   2. Forked runtime container images pushed to GHCR:
+#        - ghcr.io/corevelos/corevelos-runtime/cube-lifecycle-manager:<version>
+#        - ghcr.io/corevelos/corevelos-runtime/cube-egress:<version>
+#        - ghcr.io/corevelos/corevelos-runtime/cube-proxy:<version>
+#   3. GitHub Release on Corevelos/Corevelos-runtime with bundle + SHA256SUMS.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.9.0-corevelos.1)'
+        required: true
+        type: string
+        default: 'v0.9.0-corevelos.1'
+      build_arm64:
+        description: 'Also build arm64 bundle and images (in addition to amd64)'
+        required: false
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'corevelos-v*'
+
+concurrency:
+  group: corevelos-release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  BUILDER_IMAGE: ghcr.io/tencentcloud/cubesandbox-builder:ubuntu2004
+  UPSTREAM_ASSETS_REPO: TencentCloud/CubeSandbox
+
+jobs:
+  prepare:
+    name: Resolve version and pinned upstream assets
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      kernel_bm_amd64_release_tag: ${{ steps.pins.outputs.kernel_bm_amd64_release_tag }}
+      kernel_bm_arm64_release_tag: ${{ steps.pins.outputs.kernel_bm_arm64_release_tag }}
+      kernel_pvm_release_tag: ${{ steps.pins.outputs.kernel_pvm_release_tag }}
+      guest_image_release_tag: ${{ steps.pins.outputs.guest_image_release_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME}"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "Release version: ${VER}"
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: Read deploy/release-assets.yaml
+        id: pins
+        run: scripts/read-release-assets.sh --export
+
+      - name: Verify pinned upstream kernel and guest-image assets exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_BM_AMD64_RELEASE_TAG: ${{ steps.pins.outputs.kernel_bm_amd64_release_tag }}
+          KERNEL_PVM_RELEASE_TAG: ${{ steps.pins.outputs.kernel_pvm_release_tag }}
+          GUEST_IMAGE_RELEASE_TAG: ${{ steps.pins.outputs.guest_image_release_tag }}
+        run: |
+          set -euo pipefail
+          for tag in "${KERNEL_BM_AMD64_RELEASE_TAG}" "${KERNEL_PVM_RELEASE_TAG}" "${GUEST_IMAGE_RELEASE_TAG}"; do
+            gh release view "${tag}" --repo "${UPSTREAM_ASSETS_REPO}" >/dev/null
+            echo "Verified upstream release ${UPSTREAM_ASSETS_REPO}@${tag}"
+          done
+
+  build_docker_images:
+    name: Build & push ${{ matrix.component }} image
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: cube-lifecycle-manager
+            context: cube-lifecycle-manager
+            dockerfile: cube-lifecycle-manager/Dockerfile
+          - component: cube-egress
+            context: CubeEgress
+            dockerfile: CubeEgress/Dockerfile
+          - component: cube-proxy
+            context: CubeProxy
+            dockerfile: CubeProxy/Dockerfile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        if: inputs.build_arm64 == true
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute build metadata
+        id: meta
+        run: |
+          echo "build_time=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "${GITHUB_OUTPUT}"
+          echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "repo_lower=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "${GITHUB_OUTPUT}"
+          if [[ "${{ inputs.build_arm64 }}" == "true" ]]; then
+            echo "platforms=linux/amd64,linux/arm64" >> "${GITHUB_OUTPUT}"
+          else
+            echo "platforms=linux/amd64" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build and push image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ steps.meta.outputs.platforms }}
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}/${{ matrix.component }}:${{ needs.prepare.outputs.version }}
+            ghcr.io/${{ steps.meta.outputs.repo_lower }}/${{ matrix.component }}:latest
+          build-args: |
+            CUBE_VERSION=${{ needs.prepare.outputs.version }}
+            CUBE_COMMIT=${{ steps.meta.outputs.commit }}
+            CUBE_BUILD_TIME=${{ steps.meta.outputs.build_time }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.commit }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          cache-from: type=gha,scope=corevelos-${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=corevelos-${{ matrix.component }}
+
+  build_one_click_amd64:
+    name: Build one-click release bundle (amd64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      VMLINUX_RELEASE_PATH: deploy/one-click/assets/kernel-artifacts/vmlinux
+      PVM_VMLINUX_RELEASE_PATH: deploy/one-click/assets/kernel-artifacts/vmlinux-pvm
+      KERNEL_BM_AMD64_RELEASE_TAG: ${{ needs.prepare.outputs.kernel_bm_amd64_release_tag }}
+      KERNEL_PVM_RELEASE_TAG: ${{ needs.prepare.outputs.kernel_pvm_release_tag }}
+      GUEST_IMAGE_RELEASE_TAG: ${{ needs.prepare.outputs.guest_image_release_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: false
+          swap-storage: true
+
+      - name: Download pinned kernel assets from upstream Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf downloaded-kernel
+          mkdir -p downloaded-kernel/bm-meta downloaded-kernel/pvm-meta
+          gh release download "${KERNEL_BM_AMD64_RELEASE_TAG}" \
+            --repo "${UPSTREAM_ASSETS_REPO}" \
+            --pattern "vmlinux-amd64" \
+            --dir downloaded-kernel
+          gh release download "${KERNEL_BM_AMD64_RELEASE_TAG}" \
+            --repo "${UPSTREAM_ASSETS_REPO}" \
+            --pattern "kernel-metadata.json" \
+            --dir downloaded-kernel/bm-meta
+          gh release download "${KERNEL_PVM_RELEASE_TAG}" \
+            --repo "${UPSTREAM_ASSETS_REPO}" \
+            --pattern "vmlinux-pvm-amd64" \
+            --dir downloaded-kernel
+          if [[ "${KERNEL_PVM_RELEASE_TAG}" == "${KERNEL_BM_AMD64_RELEASE_TAG}" ]]; then
+            cp downloaded-kernel/bm-meta/kernel-metadata.json \
+              downloaded-kernel/pvm-meta/kernel-metadata.json
+          else
+            gh release download "${KERNEL_PVM_RELEASE_TAG}" \
+              --repo "${UPSTREAM_ASSETS_REPO}" \
+              --pattern "kernel-metadata.json" \
+              --dir downloaded-kernel/pvm-meta
+          fi
+          install -D -m 0644 downloaded-kernel/vmlinux-amd64 "${VMLINUX_RELEASE_PATH}"
+          install -D -m 0644 downloaded-kernel/vmlinux-pvm-amd64 "${PVM_VMLINUX_RELEASE_PATH}"
+
+          eval "$(scripts/read-kernel-metadata.sh downloaded-kernel/bm-meta/kernel-metadata.json)"
+          KERNEL_TAG="${KERNEL_BM_SOURCE_TAG}"
+          eval "$(scripts/read-kernel-metadata.sh downloaded-kernel/pvm-meta/kernel-metadata.json)"
+          PVM_KERNEL_TAG="${KERNEL_PVM_SOURCE_TAG}"
+          {
+            echo "KERNEL_TAG=${KERNEL_TAG}"
+            echo "PVM_KERNEL_TAG=${PVM_KERNEL_TAG}"
+          } >> "${GITHUB_ENV}"
+          echo "KERNEL_TAG=${KERNEL_TAG} PVM_KERNEL_TAG=${PVM_KERNEL_TAG}"
+
+      - name: Download pinned guest image from upstream Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf downloaded-guest
+          mkdir -p downloaded-guest
+          gh release download "${GUEST_IMAGE_RELEASE_TAG}" \
+            --repo "${UPSTREAM_ASSETS_REPO}" \
+            --pattern "cube-guest-image-amd64.tar.gz" \
+            --dir downloaded-guest
+          ls -lh downloaded-guest/cube-guest-image-amd64.tar.gz
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull upstream builder image
+        run: docker pull "${BUILDER_IMAGE}"
+
+      - name: Build one-click release bundle (all Corevelos-runtime binaries)
+        env:
+          CUBE_VERSION: ${{ needs.prepare.outputs.version }}
+          CUBE_COMMIT: ${{ github.sha }}
+          ONE_CLICK_DIST_VERSION: ${{ needs.prepare.outputs.version }}-amd64
+          ONE_CLICK_GUEST_IMAGE_TAR: ${{ github.workspace }}/downloaded-guest/cube-guest-image-amd64.tar.gz
+        run: |
+          set -euo pipefail
+          CUBE_BUILD_TIME="$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+            ./deploy/one-click/build-release-bundle-builder.sh
+          cd deploy/one-click/dist
+          sha256sum "cube-sandbox-one-click-${RELEASE_VERSION}-amd64.tar.gz" > SHA256SUMS-amd64.txt
+          ls -lh "cube-sandbox-one-click-${RELEASE_VERSION}-amd64.tar.gz" SHA256SUMS-amd64.txt
+
+      - name: Upload one-click amd64 bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: corevelos-one-click-${{ needs.prepare.outputs.version }}-amd64
+          path: |
+            deploy/one-click/dist/cube-sandbox-one-click-${{ needs.prepare.outputs.version }}-amd64.tar.gz
+            deploy/one-click/dist/SHA256SUMS-amd64.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish_release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - prepare
+      - build_one_click_amd64
+      - build_docker_images
+    steps:
+      - name: Download amd64 bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: corevelos-one-click-${{ needs.prepare.outputs.version }}-amd64
+          path: release-assets
+
+      - name: Create or update GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          cat > release-notes.md <<EOF
+          # Corevelos Runtime ${VERSION}
+
+          Built from commit \`${GITHUB_SHA}\` (upstream CubeSandbox master + Corevelos multi-tenant metering, physical FIEMAP storage measurement, network attribution, and hard runtime enforcement).
+
+          ## Container Images (GHCR)
+          - \`ghcr.io/${REPO_LOWER}/cube-lifecycle-manager:${VERSION}\`
+          - \`ghcr.io/${REPO_LOWER}/cube-egress:${VERSION}\`
+          - \`ghcr.io/${REPO_LOWER}/cube-proxy:${VERSION}\`
+
+          ## Upgrade Existing One-Click Node (amd64)
+          \`\`\`bash
+          gh release download ${VERSION} -R ${GITHUB_REPOSITORY} -p "cube-sandbox-one-click-${VERSION}-amd64.tar.gz"
+          tar xzf cube-sandbox-one-click-${VERSION}-amd64.tar.gz
+          cd cube-sandbox-one-click-${VERSION}-amd64
+          sudo CUBE_SANDBOX_CUBE_LCM_IMAGE="ghcr.io/${REPO_LOWER}/cube-lifecycle-manager:${VERSION}" \
+               CUBE_SANDBOX_CUBE_EGRESS_IMAGE="ghcr.io/${REPO_LOWER}/cube-egress:${VERSION}" \
+               CUBE_SANDBOX_CUBE_PROXY_IMAGE="ghcr.io/${REPO_LOWER}/cube-proxy:${VERSION}" \
+               ./install.sh --mode=upgrade
+          \`\`\`
+          EOF
+
+          if gh release view "${VERSION}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit "${VERSION}" --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md
+          else
+            gh release create "${VERSION}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Corevelos Runtime ${VERSION}" \
+              --notes-file release-notes.md
+          fi
+
+          gh release upload "${VERSION}" \
+            "release-assets/cube-sandbox-one-click-${VERSION}-amd64.tar.gz" \
+            "release-assets/SHA256SUMS-amd64.txt" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber

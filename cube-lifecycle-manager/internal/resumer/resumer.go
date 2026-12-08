@@ -137,6 +137,10 @@ func (r *Resumer) doResume(ctx context.Context, sandboxID string) error {
 		// CubeMaster.Resume) — return early if the sandbox opted out of
 		// auto-resume, and release the lock we just SET so the sweeper
 		// doesn't skip decisions for its TTL window.
+		if entry.Meta.PauseLocked {
+			r.clearState(sandboxID)
+			return errors.New("sandbox is pause-locked")
+		}
 		if !entry.Meta.AutoResume {
 			r.clearState(sandboxID)
 			return errors.New("auto_resume not enabled for sandbox")

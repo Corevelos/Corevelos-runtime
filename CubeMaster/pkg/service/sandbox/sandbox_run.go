@@ -35,6 +35,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/metering"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/affinity"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
@@ -212,6 +213,11 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 	if config.GetConfig().Common.MockCreateDirect {
 		createCtx.setMasterRsp(int(errorcode.ErrorCode_Success), "")
 		time.Sleep(time.Duration(1+rand.Intn(5)) * time.Millisecond)
+		return
+	}
+
+	if blockErr := metering.CheckCreateAllowed(ctx, req.Labels); blockErr != nil {
+		createCtx.setMasterRsp(int(errorcode.ErrorCode_Conflict), blockErr.Error())
 		return
 	}
 

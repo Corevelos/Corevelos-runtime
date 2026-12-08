@@ -5,6 +5,7 @@
 package network
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -53,6 +54,43 @@ func (m *delegateNetworkManager) RegisterHTTP(handlers map[string]http.Handler) 
 	}
 	handlers[networkMetricsPath] = newNetworkMetricsHandler()
 	return nil
+}
+
+// SandboxIPIndex returns a point-in-time map from active sandbox IP to owning
+// sandbox ID for in-process telemetry attribution.
+func (m *delegateNetworkManager) SandboxIPIndex(ctx context.Context) (map[string]string, error) {
+	if m == nil || m.tapPlugin == nil || m.tapPlugin.networkRuntime == nil {
+		return nil, fmt.Errorf("network runtime unavailable")
+	}
+	resp, err := m.tapPlugin.networkRuntime.ListTaps(ctx, &networkruntime.ListTapsRequest{})
+	if err != nil {
+		return nil, err
+	}
+	index := make(map[string]string, len(resp.Taps))
+	for _, tap := range resp.Taps {
+		if tap.SandboxIP == "" {
+			continue
+		}
+		sid := tap.OwnerSandboxID
+		if sid == "" {
+			sid = tap.SandboxID
+		}
+		if sid != "" {
+			index[tap.SandboxIP] = sid
+		}
+	}
+	return index, nil
+}
+
+// SandboxTrafficJSON returns CubeVS eBPF per-sandbox traffic metrics encoded as
+// JSON so plugins such as metering can consume them without directly importing
+// eBPF-generated CubeNet packages.
+func (m *delegateNetworkManager) SandboxTrafficJSON() ([]byte, error) {
+	metrics, err := readCubeVSSandboxTrafficMetrics()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(metrics)
 }
 
 func (l *local) handleListNetworkTaps(w http.ResponseWriter, r *http.Request) {

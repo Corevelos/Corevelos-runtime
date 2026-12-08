@@ -35,6 +35,7 @@ type GuestWorkloadRawSample struct {
 	Counters             GuestWorkloadCounters
 	CPULimitMillicores   *int64
 	MemoryCurrentBytes   uint64
+	MemoryPeakBytes      uint64
 	MemoryLimitBytes     uint64
 	MemoryLimitUnlimited bool
 }
@@ -52,6 +53,7 @@ type GuestWorkloadSnapshot struct {
 	Counters             GuestWorkloadCounters
 	CPULimitMillicores   *int64
 	MemoryCurrentBytes   uint64
+	MemoryPeakBytes      uint64
 	MemoryLimitBytes     uint64
 	MemoryLimitUnlimited bool
 }
@@ -109,6 +111,7 @@ func DecodeGuestWorkloadMetric(metric *types.Metric, workload WorkloadRef) (Gues
 			MemoryFailuresTotal:      memoryUsage.GetFailcnt(),
 		},
 		MemoryCurrentBytes:   memoryUsage.GetUsage(),
+		MemoryPeakBytes:      memoryUsage.GetMax(),
 		MemoryLimitBytes:     memoryLimit,
 		MemoryLimitUnlimited: guestMemoryLimitUnlimited(memoryLimit),
 	}, nil
@@ -147,6 +150,7 @@ func NormalizeGuestWorkloadMetrics(raw GuestWorkloadRawSample, baseline GuestWor
 		Counters:             counters,
 		CPULimitMillicores:   cloneInt64(raw.CPULimitMillicores),
 		MemoryCurrentBytes:   raw.MemoryCurrentBytes,
+		MemoryPeakBytes:      raw.MemoryPeakBytes,
 		MemoryLimitBytes:     raw.MemoryLimitBytes,
 		MemoryLimitUnlimited: raw.MemoryLimitUnlimited,
 	}, nil
