@@ -252,15 +252,10 @@ jobs:
       - name: Run Corevelos compatibility, security, and metering tests in builder
         run: |
           set -euo pipefail
+          chmod +x scripts/corevelos-ci-test.sh
           make builder-run \
             BUILDER_IMAGE="${BUILDER_IMAGE}" \
-            BUILDER_CMD='set -euo pipefail
-              cd /workspace/CubeNet/cubevs && GOARCH=amd64 go generate ./... && go test -count=1 -v -run "^TestCorevelos" ./...
-              cd /workspace/CubeMaster && go test -short -count=1 -gcflags=all=-l -v ./pkg/base/db -run "^TestCorevelos" && go test -short -count=1 -gcflags=all=-l -v ./pkg/templatecenter -run "^TestCorevelos" && go test -short -count=1 -gcflags=all=-l ./pkg/metering ./pkg/service/sandbox
-              cd /workspace/Cubelet && go test -count=1 ./plugins/cube/internals/metering ./plugins/cube/internals/resourcemetrics
-              cd /workspace/cube-lifecycle-manager && go test -count=1 ./...
-              cd /workspace/pkgs/cubedb && go test -short -count=1 ./...
-            '
+            BUILDER_CMD='bash /workspace/scripts/corevelos-ci-test.sh prebuild'
 
       - name: Build one-click release bundle (all Corevelos-runtime binaries)
         env:
@@ -272,6 +267,9 @@ jobs:
           set -euo pipefail
           CUBE_BUILD_TIME="$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
             ./deploy/one-click/build-release-bundle-builder.sh
+          make builder-run \
+            BUILDER_IMAGE="${BUILDER_IMAGE}" \
+            BUILDER_CMD='bash /workspace/scripts/corevelos-ci-test.sh postbuild'
           cd deploy/one-click/dist
           sha256sum "cube-sandbox-one-click-${RELEASE_VERSION}-amd64.tar.gz" > SHA256SUMS-amd64.txt
           ls -lh "cube-sandbox-one-click-${RELEASE_VERSION}-amd64.tar.gz" SHA256SUMS-amd64.txt
