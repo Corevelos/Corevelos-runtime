@@ -36,7 +36,7 @@ if [[ "${PHASE}" == "prebuild" ]]; then
 
   echo "=== [7/7] CubeAPI bounded lifecycle/volume timeout tests ==="
   cd /workspace/CubeAPI
-  cargo test --lib routes::tests::corevelos -- --nocapture
+  cargo test --bin cube-api routes::tests::corevelos -- --nocapture
 
   echo "=== ALL PRE-BUILD COREVELOS CHECKS PASSED ==="
 elif [[ "${PHASE}" == "postbuild" ]]; then
