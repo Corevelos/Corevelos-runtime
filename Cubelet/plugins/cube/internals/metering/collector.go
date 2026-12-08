@@ -16,6 +16,7 @@ import (
 
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/resourcemetrics"
+	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 const (
@@ -345,12 +346,48 @@ func isLoopbackRequest(r *http.Request) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func currentCubeBoxState(cb *cubeboxstore.CubeBox) (cubeboxv1.ContainerState, bool) {
+	if cb == nil {
+		return cubeboxv1.ContainerState_CONTAINER_UNKNOWN, false
+	}
+	if cb.ContainersMap != nil {
+		id := cb.FirstContainerName
+		if id == "" {
+			id = cb.ID
+		}
+		if ctr, err := cb.ContainersMap.Get(id); err == nil && ctr != nil && ctr.Status != nil {
+			return ctr.Status.Get().State(), true
+		}
+	}
+	if cb.Status != nil {
+		return cb.Status.Get().State(), true
+	}
+	return cubeboxv1.ContainerState_CONTAINER_UNKNOWN, false
+}
+
 func deriveCubeBoxState(cb *cubeboxstore.CubeBox) string {
 	if cb == nil {
 		return "unknown"
 	}
 	if cb.DeletedTime != nil && !cb.DeletedTime.IsZero() {
 		return "terminated"
+	}
+	if state, ok := currentCubeBoxState(cb); ok {
+		switch state {
+		case cubeboxv1.ContainerState_CONTAINER_PAUSED:
+			return "paused"
+		case cubeboxv1.ContainerState_CONTAINER_PAUSING:
+			return "pausing"
+		case cubeboxv1.ContainerState_CONTAINER_EXITED:
+			return "terminated"
+		case cubeboxv1.ContainerState_CONTAINER_RUNNING:
+			return "running"
+		case cubeboxv1.ContainerState_CONTAINER_CREATED:
+			if cb.RestartState != "" {
+				return strings.ToLower(cb.RestartState)
+			}
+			return "running"
+		}
 	}
 	if cb.RestartState != "" {
 		return strings.ToLower(cb.RestartState)

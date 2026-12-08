@@ -177,3 +177,55 @@ func TestNodeMeteringCollector_ComputeNetworkAuthAndConcurrency(t *testing.T) {
 		t.Errorf("expected attributed sbx1 network entry: %+v", snap.Network.Sandboxes[1])
 	}
 }
+
+func TestDeriveCubeBoxState_PausedPausingExitedAndNilContainers(t *testing.T) {
+	nowNS := time.Date(2026, 12, 8, 5, 0, 0, 0, time.UTC).UnixNano()
+
+	// 1. Nil ContainersMap and nil Status must never panic and defaults to "running".
+	bare := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sbx-bare"}}
+	if got := deriveCubeBoxState(bare); got != "running" {
+		t.Fatalf("bare cubebox state = %q, want running", got)
+	}
+
+	// 2. Main container PausedAt -> "paused" (even if FinishedAt was stamped during pause exit).
+	paused := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sbx-paused"}}
+	paused.AddContainer(&cubeboxstore.Container{
+		Metadata: cubeboxstore.Metadata{ID: "sbx-paused"},
+		IsPod:    true,
+		Status:   cubeboxstore.StoreStatus(cubeboxstore.Status{StartedAt: nowNS, PausedAt: nowNS + 1, FinishedAt: nowNS + 2}),
+	})
+	if got := deriveCubeBoxState(paused); got != "paused" {
+		t.Fatalf("paused cubebox state = %q, want paused", got)
+	}
+
+	// 3. Main container PausingAt -> "pausing".
+	pausing := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sbx-pausing"}}
+	pausing.AddContainer(&cubeboxstore.Container{
+		Metadata: cubeboxstore.Metadata{ID: "sbx-pausing"},
+		IsPod:    true,
+		Status:   cubeboxstore.StoreStatus(cubeboxstore.Status{StartedAt: nowNS, PausingAt: nowNS + 1}),
+	})
+	if got := deriveCubeBoxState(pausing); got != "pausing" {
+		t.Fatalf("pausing cubebox state = %q, want pausing", got)
+	}
+
+	// 4. Main container FinishedAt (without PausedAt/PausingAt) -> "terminated".
+	exited := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sbx-exited"}}
+	exited.AddContainer(&cubeboxstore.Container{
+		Metadata: cubeboxstore.Metadata{ID: "sbx-exited"},
+		IsPod:    true,
+		Status:   cubeboxstore.StoreStatus(cubeboxstore.Status{StartedAt: nowNS, FinishedAt: nowNS + 1}),
+	})
+	if got := deriveCubeBoxState(exited); got != "terminated" {
+		t.Fatalf("exited cubebox state = %q, want terminated", got)
+	}
+
+	// 5. Fallback to CubeBox.Status when ContainersMap is nil.
+	statusOnlyPaused := &cubeboxstore.CubeBox{
+		Metadata: cubeboxstore.Metadata{ID: "sbx-status-only"},
+		Status:   cubeboxstore.StoreStatus(cubeboxstore.Status{PausedAt: nowNS}),
+	}
+	if got := deriveCubeBoxState(statusOnlyPaused); got != "paused" {
+		t.Fatalf("status-only paused cubebox state = %q, want paused", got)
+	}
+}

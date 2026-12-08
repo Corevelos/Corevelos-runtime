@@ -587,3 +587,82 @@ func TestDurableWebhookPusherAndHTTPRoutes(t *testing.T) {
 		t.Fatalf("GET /cube/metering/events failed: code=%d headers=%v body=%s", recEv.Code, recEv.Header(), recEv.Body.String())
 	}
 }
+
+func TestIngestNodeSnapshot_SkipsPausedComputeAndPreservesDiscoveredPausedState(t *testing.T) {
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	svc := NewService(ServiceOptions{
+		Store: st,
+		Now:   func() time.Time { return now },
+	})
+	ctx := context.Background()
+
+	// Known sandbox that transitioned to paused.
+	if err := svc.RecordCreate(ctx, CreateRecord{
+		SandboxID:  "sbx-known-paused",
+		CPUMilli:   2000,
+		MemoryMB:   1024,
+		Metadata:   map[string]string{"corevelos.owner": "tenant-p"},
+		OccurredAt: now,
+	}); err != nil {
+		t.Fatalf("RecordCreate: %v", err)
+	}
+	if err := svc.RecordPause(ctx, "sbx-known-paused", "idle_timeout", now.Add(5*time.Second)); err != nil {
+		t.Fatalf("RecordPause: %v", err)
+	}
+
+	// Snapshot includes both the known paused sandbox AND an undiscovered legacy sandbox already paused on the node.
+	err := svc.IngestNodeSnapshot(ctx, "node-1", "10.0.0.1", NodeMeteringSnapshot{
+		SchemaVersion: "v1",
+		NodeID:        "node-1",
+		CollectedAt:   now.Add(20 * time.Second),
+		Compute: []SandboxComputeMetrics{
+			{
+				SandboxID: "sbx-known-paused",
+				State:     "paused",
+				HostSandbox: &HostSandboxComputeMetrics{
+					Availability:       "available",
+					CPUUsageTotalNS:    5_000_000_000,
+					MemoryCurrentBytes: 128 * 1024 * 1024,
+				},
+			},
+			{
+				SandboxID: "sbx-discovered-paused",
+				State:     "paused",
+				Labels:    map[string]string{"corevelos.owner": "tenant-p"},
+				HostSandbox: &HostSandboxComputeMetrics{
+					Availability:       "available",
+					CPUUsageTotalNS:    2_000_000_000,
+					MemoryCurrentBytes: 64 * 1024 * 1024,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("IngestNodeSnapshot: %v", err)
+	}
+
+	// Discovered paused sandbox must be stored as StatePaused, never StateRunning.
+	discovered, err := svc.GetSandboxView(ctx, "sbx-discovered-paused")
+	if err != nil {
+		t.Fatalf("GetSandboxView(sbx-discovered-paused): %v", err)
+	}
+	if discovered.State != StatePaused {
+		t.Fatalf("discovered paused sandbox state = %q, want %q", discovered.State, StatePaused)
+	}
+
+	// Neither paused sandbox may emit any compute usage CloudEvent.
+	evs, err := svc.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 50, Format: FormatCloudEvents})
+	if err != nil {
+		t.Fatalf("QueryEvents: %v", err)
+	}
+	for _, raw := range evs.Events {
+		ce, ok := raw.(CloudEvent)
+		if !ok {
+			continue
+		}
+		if ce.Type == TypeUsageCompute {
+			t.Fatalf("unexpected compute usage event emitted for paused sandbox: %+v", ce)
+		}
+	}
+}

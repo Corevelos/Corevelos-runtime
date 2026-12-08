@@ -127,8 +127,11 @@ func (s *Service) IngestNodeSnapshot(ctx context.Context, nodeID, nodeIP string,
 
 	// 1. Process compute & memory telemetry with epoch-aware delta tracking.
 	for _, c := range snap.Compute {
-		row, err := s.loadSandboxForTelemetry(ctx, c.SandboxID, c.Labels, nodeID, nodeIP, now)
+		row, err := s.loadSandboxForTelemetry(ctx, c.SandboxID, c.State, c.Labels, nodeID, nodeIP, now)
 		if err != nil {
+			continue
+		}
+		if row.State == StatePaused || row.State == StateTerminated || c.State == "paused" || c.State == "terminated" {
 			continue
 		}
 		s.emitComputeUsageEvent(ctx, row, c, now)
@@ -182,7 +185,7 @@ func (s *Service) IngestNodeSnapshot(ctx context.Context, nodeID, nodeIP string,
 	return nil
 }
 
-func (s *Service) loadSandboxForTelemetry(ctx context.Context, sandboxID string, labels map[string]string, nodeID, nodeIP string, now time.Time) (SandboxStateRow, error) {
+func (s *Service) loadSandboxForTelemetry(ctx context.Context, sandboxID, observedState string, labels map[string]string, nodeID, nodeIP string, now time.Time) (SandboxStateRow, error) {
 	row, err := s.store.GetSandboxState(ctx, sandboxID)
 	if err == nil {
 		return *row, nil
@@ -194,6 +197,15 @@ func (s *Service) loadSandboxForTelemetry(ctx context.Context, sandboxID string,
 	if len(metaBytes) == 0 || string(metaBytes) == "null" {
 		metaBytes = []byte("{}")
 	}
+	state := StateRunning
+	switch observedState {
+	case "paused":
+		state = StatePaused
+	case "pausing":
+		state = StatePausing
+	case "terminated":
+		state = StateTerminated
+	}
 	discovered := SandboxStateRow{
 		SandboxID:        sandboxID,
 		Subject:          attr.Subject,
@@ -202,7 +214,7 @@ func (s *Service) loadSandboxForTelemetry(ctx context.Context, sandboxID string,
 		Unattributed:     attr.Unattributed,
 		NodeID:           nodeID,
 		NodeIP:           nodeIP,
-		State:            StateRunning,
+		State:            state,
 		CreatedAt:        now,
 		StartedAt:        now,
 		LastTransitionAt: now,
