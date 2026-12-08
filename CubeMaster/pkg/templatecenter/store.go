@@ -452,6 +452,9 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			log.G(ctx).Warnf("warm ready template locality fail:%v", warmErr)
 		}
 		if includeSnapshotSide {
+			if err := warmReadyTemplateRequests(ctx); err != nil {
+				log.G(ctx).Warnf("warm ready template requests fail:%v", err)
+			}
 			startSnapshotReconciler(ctx)
 			// CubeMaster only. The stuck-job sweep replays the post-build
 			// pipeline (artifact registration + distribution + template
@@ -2039,6 +2042,8 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 				if err = applyStoredCreateBackend(req, rec.Backend); err != nil {
 					return err
 				}
+				// Reuse the kind from the same authoritative snapshot row.
+				setTemplateKindCache(templateID, TemplateKindSnapshot)
 				if err = setTemplateRequestCache(templateID, req); err != nil {
 					log.G(ctx).Warnf("set snapshot request cache fail, snapshot=%s err=%v", templateID, err)
 				}
@@ -2071,6 +2076,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 			if err = applyStoredCreateBackend(req, def.StorageBackend); err != nil {
 				return err
 			}
+			setTemplateKindCache(templateID, strings.TrimSpace(def.Kind))
 			if err = setTemplateRequestCache(templateID, req); err != nil {
 				log.G(ctx).Warnf("set template request cache fail, template=%s err=%v", templateID, err)
 			}
@@ -2100,11 +2106,11 @@ func ListReplicas(ctx context.Context, templateID string) ([]models.TemplateRepl
 	if !isReady() {
 		return nil, ErrTemplateStoreNotInitialized
 	}
-	var replicas []models.TemplateReplica
-	err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).
-		Where("template_id = ?", templateID).
-		Order("node_id asc").Find(&replicas).Error
-	return replicas, err
+	return readCreateReplicas(ctx, templateID, func() ([]models.TemplateReplica, error) {
+		var replicas []models.TemplateReplica
+		err := store.db.WithContext(ctx).Table(constants.TemplateReplicaTableName).Where("template_id = ?", templateID).Order("node_id asc").Find(&replicas).Error
+		return replicas, err
+	})
 }
 
 // maxListReplicasBatchSize bounds the IN predicate below: MySQL prepared
@@ -2422,6 +2428,18 @@ func ResolveTemplateReadyReplica(ctx context.Context, templateID, preferredNodeI
 
 func isTemplateReplicaSchedulable(ctx context.Context, templateID, nodeID string) bool {
 	if !isReady() || strings.TrimSpace(templateID) == "" || strings.TrimSpace(nodeID) == "" {
+		return false
+	}
+	if ctx.Value(createReplicaReadKey{}) != nil {
+		rows, err := ListReplicas(ctx, templateID)
+		if err != nil {
+			return false
+		}
+		for _, row := range rows {
+			if row.NodeID == nodeID {
+				return isReplicaSchedulableNow(ctx, replicaModelToStatus(row))
+			}
+		}
 		return false
 	}
 	replica := models.TemplateReplica{}

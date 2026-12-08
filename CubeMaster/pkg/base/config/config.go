@@ -162,6 +162,9 @@ type Debug struct {
 }
 
 type DBConfig struct {
+	// Extra forwards engine-specific settings, including verified PostgreSQL TLS.
+	Extra map[string]string `yaml:"extra"`
+
 	// Driver selects the dao engine ("mysql", future: "postgres", ...).
 	// Empty defaults to "mysql" for backwards compatibility with v0.2.2
 	// configurations that pre-date the multi-driver dao layer.

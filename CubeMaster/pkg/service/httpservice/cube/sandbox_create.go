@@ -82,6 +82,7 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	}))
 	resolveResult := &templateResolveResult{}
 	ctx = withTemplateResolveResult(ctx, resolveResult)
+	ctx = templatecenter.WithCreateReplicaRead(ctx)
 	var metadata webhook.LifecycleFields
 	if sandbox.WebhooksEnabled() {
 		metadata = webhook.UserMetadata(req.Labels)

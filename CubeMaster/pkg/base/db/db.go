@@ -34,6 +34,7 @@ func ConfigFromDBConfig(src *config.DBConfig) (dao.Config, error) {
 	}
 	return dao.Config{
 		Driver:                      src.Driver,
+		Extra:                       src.Extra,
 		Addr:                        src.Addr,
 		User:                        src.User,
 		Pwd:                         src.Pwd,

@@ -39,6 +39,9 @@ const SNAPSHOT_LONG_ROUTE_TIMEOUT: Duration = Duration::from_secs(240);
 const FORK_ROUTE_TIMEOUT: Duration = Duration::from_secs(1560);
 
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_timeouts(state, DEFAULT_ROUTE_TIMEOUT, PAUSE_RESUME_ROUTE_TIMEOUT, SNAPSHOT_LONG_ROUTE_TIMEOUT)
+}
+fn build_router_with_timeouts(state: AppState, standard: Duration, lifecycle: Duration, long: Duration) -> Router {
     let auth_configured = state
         .config
         .auth_callback_url
@@ -52,15 +55,15 @@ pub fn build_router(state: AppState) -> Router {
 
     let standard_router = apply_http_layers(
         Router::new().merge(build_e2b_router(&state, auth_configured)),
-        DEFAULT_ROUTE_TIMEOUT,
+        standard,
     );
     let pause_resume_router = apply_http_layers(
         Router::new().merge(build_e2b_pause_resume_router(&state, auth_configured)),
-        PAUSE_RESUME_ROUTE_TIMEOUT,
+        lifecycle,
     );
     let snapshot_long_router = apply_http_layers(
         Router::new().merge(build_e2b_snapshot_long_router(&state, auth_configured)),
-        SNAPSHOT_LONG_ROUTE_TIMEOUT,
+        long,
     );
     let fork_router = apply_http_layers(
         Router::new().merge(build_fork_routes(&state, auth_configured)),
@@ -93,14 +96,13 @@ fn build_e2b_snapshot_long_router(state: &AppState, auth_configured: bool) -> Ro
     Router::new()
         .merge(build_long_sandbox_routes(state, auth_configured))
         .merge(build_long_template_routes(state, auth_configured))
+        .merge(build_long_volume_routes(state, auth_configured))
 }
 
 fn build_sandbox_routes(state: &AppState, auth_configured: bool) -> Router<AppState> {
     let routes = Router::new()
         .route("/sandboxes", get(sandboxes::list_sandboxes))
-        .route("/sandboxes", post(sandboxes::create_sandbox))
         .route("/v2/sandboxes", get(sandboxes::list_sandboxes_v2))
-        .route("/v2/sandboxes", post(sandboxes::create_sandbox_v2))
         .route("/sandboxes/:sandboxID", get(sandboxes::get_sandbox))
         .route(
             "/sandboxes/:sandboxID/exposed-ports/:containerPort",
@@ -137,6 +139,8 @@ fn build_sandbox_routes(state: &AppState, auth_configured: bool) -> Router<AppSt
 /// volume, and a 30s cancel leaves the volume's in-flight create count set.
 fn build_e2b_pause_resume_router(state: &AppState, auth_configured: bool) -> Router<AppState> {
     let routes = Router::new()
+        .route("/sandboxes", post(sandboxes::create_sandbox))
+        .route("/v2/sandboxes", post(sandboxes::create_sandbox_v2))
         .route(
             "/sandboxes/:sandboxID/volumes",
             post(sandboxes::attach_sandbox_volume),
@@ -229,15 +233,8 @@ fn build_long_template_routes(state: &AppState, auth_configured: bool) -> Router
 
 fn build_volume_routes(state: &AppState, auth_configured: bool) -> Router<AppState> {
     let routes = Router::new()
-        .route("/v2/volumes", post(volumes::create_volume_v2))
-        .route(
-            "/volumes",
-            get(volumes::list_volumes).post(volumes::create_volume),
-        )
-        .route(
-            "/volumes/:volumeID",
-            get(volumes::get_volume).delete(volumes::delete_volume),
-        );
+        .route("/volumes", get(volumes::list_volumes))
+        .route("/volumes/:volumeID", get(volumes::get_volume));
     // Every SDK content call signs at least once, and each signature forks
     // the volume plugin.
     let content = Router::new().route(
@@ -250,6 +247,15 @@ fn build_volume_routes(state: &AppState, auth_configured: bool) -> Router<AppSta
         state,
         auth_configured,
     ))
+}
+
+// Metadata/quota operations over remote PostgreSQL retain a finite long budget.
+fn build_long_volume_routes(state: &AppState, auth_configured: bool) -> Router<AppState> {
+    let routes = Router::new()
+        .route("/v2/volumes", post(volumes::create_volume_v2))
+        .route("/volumes", post(volumes::create_volume))
+        .route("/volumes/:volumeID", delete(volumes::delete_volume));
+    with_auth(routes, state, auth_configured)
 }
 
 fn with_auth(
@@ -1729,5 +1735,173 @@ mod tests {
             .await;
         assert_eq!(omitted_resp.status_code(), StatusCode::ACCEPTED);
         assert_deprecation(&omitted_resp, false);
+    }
+
+    #[tokio::test]
+    async fn corevelos_volume_mutations_keep_bounded_long_timeout_and_auth() {
+        use super::build_router_with_timeouts;
+        use axum::http::header::{AUTHORIZATION, HeaderValue};
+        use axum::routing::get;
+        use std::time::Duration;
+        async fn slow_master() -> Json<Value> {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Json(serde_json::json!({"ret":{"ret_code":0,"ret_msg":"ok"},
+                "volume":{"volume_id":"probe","name":"probe","token":"fixture"},"items":[]}))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let master = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/cube/volume", get(slow_master).post(slow_master))
+                    .route("/cube/volume/:id", get(slow_master).delete(slow_master)),
+            )
+            .await
+            .unwrap();
+        });
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = format!("http://{address}");
+        config.cube_api_key = Some("fixture-key".to_string());
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router_with_timeouts(
+            state.clone(),
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+        server
+            .post("/volumes")
+            .json(&serde_json::json!({"name":"probe"}))
+            .await
+            .assert_status_unauthorized();
+        server
+            .delete("/volumes/probe")
+            .await
+            .assert_status_unauthorized();
+        let auth = HeaderValue::from_static("Bearer fixture-key");
+        let created = server
+            .post("/volumes")
+            .add_header(AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({"name":"probe"}))
+            .await;
+        assert_eq!(created.status_code(), StatusCode::CREATED);
+        assert_eq!(created.json::<Value>()["volumeID"], "probe");
+        assert_eq!(
+            server
+                .delete("/volumes/probe")
+                .add_header(AUTHORIZATION, auth.clone())
+                .await
+                .status_code(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            server
+                .get("/volumes")
+                .add_header(AUTHORIZATION, auth.clone())
+                .await
+                .status_code(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        assert_eq!(
+            server
+                .get("/volumes/probe")
+                .add_header(AUTHORIZATION, auth.clone())
+                .await
+                .status_code(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        let bounded = TestServer::new(build_router_with_timeouts(
+            state,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+        ))
+        .unwrap();
+        assert_eq!(
+            bounded
+                .post("/volumes")
+                .add_header(AUTHORIZATION, auth)
+                .json(&serde_json::json!({"name":"probe"}))
+                .await
+                .status_code(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        master.abort();
+    }
+
+    #[tokio::test]
+    async fn corevelos_sandbox_create_uses_bounded_lifecycle_timeout_and_auth() {
+        use super::build_router_with_timeouts;
+        use axum::http::header::{AUTHORIZATION, HeaderValue};
+        use axum::routing::post;
+        use std::time::Duration;
+        async fn slow_rejection() -> Json<Value> {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Json(serde_json::json!({"ret":{"ret_code":130400,"ret_msg":"fixture backend rejection"}}))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let master = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/cube/sandbox", post(slow_rejection))
+                    .route("/cube/sandbox/list", post(slow_rejection)),
+            )
+            .await
+            .unwrap();
+        });
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = format!("http://{address}");
+        config.cube_api_key = Some("fixture-key".to_string());
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router_with_timeouts(
+            state.clone(),
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+        let body = serde_json::json!({"templateID":"tpl-fixture","timeout":600});
+        server
+            .post("/sandboxes")
+            .json(&body)
+            .await
+            .assert_status_unauthorized();
+        let auth = HeaderValue::from_static("Bearer fixture-key");
+        let response = server
+            .post("/sandboxes")
+            .add_header(AUTHORIZATION, auth.clone())
+            .json(&body)
+            .await;
+        assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+        assert!(response.text().contains("fixture backend rejection"));
+        assert_eq!(
+            server
+                .get("/sandboxes")
+                .add_header(AUTHORIZATION, auth.clone())
+                .await
+                .status_code(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        let bounded = TestServer::new(build_router_with_timeouts(
+            state,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        ))
+        .unwrap();
+        assert_eq!(
+            bounded
+                .post("/sandboxes")
+                .add_header(AUTHORIZATION, auth)
+                .json(&body)
+                .await
+                .status_code(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        master.abort();
     }
 }

@@ -239,6 +239,11 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 	createCtx.Wait()
 	createCtx.endTime = time.Now()
 
+	log.G(ctx).WithFields(map[string]interface{}{
+		"startupCubeletMs": createCtx.cubeletEndTime.Sub(createCtx.cubeletStartTime).Milliseconds(),
+		"startupSpecMs":    createCtx.specCost.Milliseconds(), "startupRedisMs": createCtx.redisCost.Milliseconds(),
+		"startupQueueMs": createCtx.startHandleTime.Sub(createCtx.startTime).Milliseconds(),
+	}).Info("native sandbox runtime timings")
 	go createCtx.dealMetric()
 	return
 }

@@ -43,6 +43,7 @@ type KubeletConfig struct {
 	DisableCreateNode bool `toml:"disable_create_node,omitempty"`
 
 	NodeStatusUpdateFrequency tomlext.Duration `toml:"node_status_update_frequency,omitempty"`
+	NodeStatusRequestTimeout tomlext.Duration `toml:"node_status_request_timeout,omitempty"`
 
 	CubeOpsAddr    string           `toml:"cubeops_addr,omitempty"`
 	CubeOpsTimeout tomlext.Duration `toml:"cubeops_timeout,omitempty"`
@@ -54,6 +55,7 @@ func DefaultCubeletConfig() *KubeletConfig {
 		ResyncInterval:            10 * time.Hour,
 		DisableCreateNode:         false,
 		NodeStatusUpdateFrequency: tomlext.FromStdTime(10 * time.Second),
+		NodeStatusRequestTimeout: tomlext.FromStdTime(10 * time.Second),
 		CubeOpsTimeout:            tomlext.FromStdTime(10 * time.Minute),
 	}
 }

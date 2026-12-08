@@ -249,6 +249,19 @@ jobs:
       - name: Pull upstream builder image
         run: docker pull "${BUILDER_IMAGE}"
 
+      - name: Run Corevelos compatibility, security, and metering tests in builder
+        run: |
+          set -euo pipefail
+          make builder-run \
+            BUILDER_IMAGE="${BUILDER_IMAGE}" \
+            BUILDER_CMD='set -euo pipefail
+              cd /workspace/CubeNet/cubevs && GOARCH=amd64 go generate ./... && go test -count=1 -v -run "^TestCorevelos" ./...
+              cd /workspace/CubeMaster && go test -short -count=1 -gcflags=all=-l -v ./pkg/base/db -run "^TestCorevelos" && go test -short -count=1 -gcflags=all=-l -v ./pkg/templatecenter -run "^TestCorevelos" && go test -short -count=1 -gcflags=all=-l ./pkg/metering ./pkg/service/sandbox
+              cd /workspace/Cubelet && go test -count=1 ./plugins/cube/internals/metering ./plugins/cube/internals/resourcemetrics
+              cd /workspace/cube-lifecycle-manager && go test -count=1 ./...
+              cd /workspace/pkgs/cubedb && go test -short -count=1 ./...
+            '
+
       - name: Build one-click release bundle (all Corevelos-runtime binaries)
         env:
           CUBE_VERSION: ${{ needs.prepare.outputs.version }}

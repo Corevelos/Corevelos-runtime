@@ -570,4 +570,7 @@ static __always_inline __attribute__((used)) __u32 __btf_pin(void)
 	       __builtin_btf_type_id(*(struct dns_allow_value *)0, BPF_TYPE_ID_LOCAL);
 }
 
+/* Operator-owned platform peer addresses; never populated from VM policies. */
+const volatile __u32 corevelos_protected_ips[32] = {};
+
 #endif /* __CUBEVS_H */

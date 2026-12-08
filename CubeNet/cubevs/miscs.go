@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"strings"
 
@@ -64,7 +65,46 @@ func resolveL7Marks(p Params) (http, https, mask uint32, err error) {
 	return http, https, mask, nil
 }
 
+func platformProtectedPeers(value string) ([32]uint32, error) {
+	var peers [32]uint32
+	seen := map[uint32]bool{}
+	next := 0
+	for _, raw := range strings.Split(value, ",") {
+		if raw == "" {
+			continue
+		}
+		ip := net.ParseIP(raw)
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+			return peers, fmt.Errorf("invalid protected control peer")
+		}
+		if ip.To4() == nil {
+			continue
+		} // Native guest IPv6 is dropped at the TAP.
+		addr := ipToUint32(ip)
+		if seen[addr] {
+			continue
+		}
+		if next == len(peers) {
+			return peers, fmt.Errorf("protected control peer limit exceeded")
+		}
+		peers[next] = addr
+		next++
+		seen[addr] = true
+	}
+	return peers, nil
+}
+
 func rewriteConstants(vars map[string]*ebpf.VariableSpec, params Params) error {
+	peers, peerErr := platformProtectedPeers(os.Getenv("COREVELOS_CONTROL_PEERS"))
+	if peerErr != nil {
+		return peerErr
+	}
+	if v := vars["corevelos_protected_ips"]; v != nil {
+		if err := v.Set(peers); err != nil {
+			return err
+		}
+	}
+
 	var err error
 	l7HTTP, l7HTTPS, l7Mask, l7Err := resolveL7Marks(params)
 	if l7Err != nil {

@@ -247,6 +247,7 @@ func initDatabaseSchema(ctx context.Context, cfg *config.Config) error {
 	}
 	daoCfg := dao.Config{
 		Driver:                      src.Driver,
+		Extra:                       src.Extra,
 		Addr:                        src.Addr,
 		User:                        src.User,
 		Pwd:                         src.Pwd,

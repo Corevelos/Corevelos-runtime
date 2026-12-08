@@ -1163,6 +1163,17 @@ int from_cube(struct __sk_buff *skb)
 
 	daddr = l3->daddr;
 	proto = l3->protocol;
+    /* Check metadata before fast paths; preserve shared resolver port 53. */
+    __u16 protected_dport = 0;
+    if (proto == IPPROTO_TCP) {
+        if (!__pull_headers(skb, &l2, &l3, &l4)) return TC_ACT_SHOT;
+        protected_dport = l4->dest;
+    } else if (proto == IPPROTO_UDP) {
+        if (!__pull_headers_udp(skb, &l2, &l3, &udp)) return TC_ACT_SHOT;
+        protected_dport = udp->dest;
+    }
+    if (corevelos_metadata_flow(daddr, protected_dport, proto))
+        return proto == IPPROTO_TCP ? tcp_send_reset(skb, ifindex, mvm_inner_ip) : TC_ACT_SHOT;
 
 	err = snat(skb, l3, mvm_meta->ip);
 	if (err) {
@@ -1303,6 +1314,10 @@ int from_cube(struct __sk_buff *skb)
 			      SANDBOX_METRIC_DROP);
 		return TC_ACT_SHOT;
 	}
+
+    /* Authenticated inbound mapping replies have already returned above. */
+    if (corevelos_management_destination(daddr, protected_dport))
+        return proto == IPPROTO_TCP ? tcp_send_reset(skb, ifindex, mvm_inner_ip) : TC_ACT_SHOT;
 
 	if (proto == IPPROTO_TCP) {
 		tcp_ret = do_tcp_nat(skb, mvm_meta);

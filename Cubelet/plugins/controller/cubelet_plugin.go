@@ -6,6 +6,7 @@ package controller
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/containerd/containerd/v2/plugins"
 	"github.com/containerd/plugin"
@@ -67,7 +68,7 @@ func registerCubelet() {
 			metaCfg := config.GetConfig().MetaServerConfig
 			var client *masterclient.Client
 			if metaCfg != nil && metaCfg.MetaServerEndpoint != "" {
-				client = masterclient.New("http://"+metaCfg.MetaServerEndpoint, tomlext.ToStdTime(cfg.NodeStatusUpdateFrequency))
+				client = masterclient.New("http://"+metaCfg.MetaServerEndpoint, nodeStatusClientTimeout(cfg))
 			}
 
 			obj, err = ic.GetByID(constants.ControllerPlugin, constants.PluginRunTemplateManager.ID())
@@ -98,4 +99,14 @@ func registerCubelet() {
 			return cl, nil
 		},
 	})
+}
+
+// A report interval is not a request deadline. Remote SQL registration can
+// require several network round trips even when reports are scheduled every second.
+func nodeStatusClientTimeout(cfg *cubelet.KubeletConfig) time.Duration {
+	timeout := tomlext.ToStdTime(cfg.NodeStatusRequestTimeout)
+	if timeout <= 0 {
+		return 10 * time.Second
+	}
+	return timeout
 }

@@ -200,6 +200,40 @@ enum flow_verdict {
  * /32 key and could never match them, so an already-authorized L7 flow fell
  * through to deny_out (e.g. 0.0.0.0/0) and was silently dropped.
  */
+/* Infrastructure restrictions run before every customer allow entry. */
+static __always_inline bool corevelos_metadata_destination(__u32 ip)
+{
+    return ip == bpf_htonl(0xa9fea9fe) || /* standard cloud instance metadata */
+           ip == bpf_htonl(0xa9fe0017) || /* Tencent metadata */
+           ip == bpf_htonl(0xa9feaa02) || /* ECS task credentials */
+           ip == bpf_htonl(0xa9feaa17) || /* EKS pod identity */
+           ip == bpf_htonl(0x646464c8);   /* Alibaba metadata */
+}
+/* Some cloud platforms share a metadata IP with their DNS resolver. DNS is
+ * still subject to the VM policy; metadata web/credential access never is. */
+static __always_inline bool corevelos_metadata_flow(__u32 ip, __u16 port, __u8 protocol)
+{
+    return corevelos_metadata_destination(ip) &&
+           !((protocol == IPPROTO_TCP || protocol == IPPROTO_UDP) && port == bpf_htons(53));
+}
+static __always_inline bool corevelos_management_destination(__u32 ip, __u16 port)
+{
+    bool management = false;
+    switch (bpf_ntohs(port)) {
+    case 3000: case 3010: case 3306: case 5432: case 6379:
+    case 8082: case 8083: case 8089: case 8790: case 9000:
+    case 9001: case 9091: case 9966: case 9998: case 9999: case 12088:
+        management = true;
+    }
+    if (!management) return false;
+    if (ip == nodenic_ip) return true;
+    for (int i = 0; i < 32; i++) {
+        if (!corevelos_protected_ips[i]) break;
+        if (ip == corevelos_protected_ips[i]) return true;
+    }
+    return false;
+}
+
 static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 						 __u16 dport, __u8 protocol)
 {
@@ -207,6 +241,8 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 	struct net_policy_value_v3 *value;
 	void *inner_map;
 	__u64 now = bpf_ktime_get_ns();
+    if (corevelos_metadata_flow(daddr, dport, protocol) || corevelos_management_destination(daddr, dport)) return FLOW_REJECT;
+
 
 	/* internal traffic destined for the MVM gateway is always allowed */
 	if (daddr == mvm_gateway_ip)

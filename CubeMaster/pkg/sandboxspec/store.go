@@ -148,7 +148,8 @@ func doPut(ctx context.Context, sandboxID string, req *sandboxtypes.CreateCubeSa
 	//   - id is preserved on conflict (UNIQUE-key-only conflict path),
 	//   - created_at is preserved on conflict (only set on first insert),
 	//   - updated_at is automatically refreshed by gorm via UpdateTime hook.
-	return client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+	// The scalar one-statement UPSERT is atomic without ORM transaction setup.
+	return client.Session(&gorm.Session{SkipDefaultTransaction: true}).WithContext(ctx).Table(constants.SandboxSpecTableName).
 		Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "sandbox_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{
