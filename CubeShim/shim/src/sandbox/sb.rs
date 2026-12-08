@@ -965,19 +965,24 @@ impl SandBox {
         // Add externally passed pmem
         vc.add_pmems(&self.conf.pmem);
 
-        // Check if extra kernel parameters conflict with existing ones
+        // Fill derived guest cmdline params before conflict checking.
         if !self.conf.extra_kernel_params.is_empty() {
-            let conflicts = vc.check_cmdline_conflicts(&self.conf.extra_kernel_params);
+            let extra_kernel_params = super::kernel_cmdline::fill_damon_monitor_region(
+                &self.conf.extra_kernel_params,
+                self.conf.vm_res.memory << 20, // MiB -> bytes
+            )
+            .map_err(|e| format!("invalid kernel cmdline append: {e}"))?;
+
+            let conflicts = vc.check_cmdline_conflicts(&extra_kernel_params);
             if !conflicts.is_empty() {
                 return Err(format!(
                     "kernel parameter conflicts detected, cannot create container: {}",
                     conflicts.join("; ")
                 ));
             }
-        }
-
-        for param in self.conf.extra_kernel_params.iter() {
-            vc.add_cmdline(param.clone());
+            for param in extra_kernel_params {
+                vc.add_cmdline(param);
+            }
         }
 
         Ok(vc)
@@ -1628,15 +1633,26 @@ impl SandBox {
     ) -> CResult<String> {
         let tag = match super::virtiofs_tag::resolve_virtiofs_tag(req.tag.trim()) {
             Ok(tag) => tag,
-            Err(e) => return Err(e),
+            Err(e) => {
+                return Err(capabilities::coded_hotplug(
+                    capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                    e,
+                ))
+            }
         };
         if req.shared_dir.trim().is_empty() {
-            return Err("shared_dir is empty".to_string());
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                "shared_dir is empty",
+            ));
         }
         if !valid_container_mount_path(&req.mount_path) {
-            return Err(format!(
-                "mount_path must be an absolute path below /: {:?}",
-                req.mount_path
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_INVALID_ARGUMENT,
+                format!(
+                    "mount_path must be an absolute path below /: {:?}",
+                    req.mount_path
+                ),
             ));
         }
 
@@ -1647,8 +1663,26 @@ impl SandBox {
             let existing_bdf = sb
                 .check_hotplug_virtiofs_ready(&tag, &req.shared_dir, req.read_only)
                 .await?;
-            let ch = sb.ch.as_ref().ok_or("hypervisor is None")?.clone();
-            let client = sb.client.as_ref().ok_or("agent client is None")?.clone();
+            let ch = sb
+                .ch
+                .as_ref()
+                .ok_or_else(|| {
+                    capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_UNAVAILABLE,
+                        "hypervisor is None",
+                    )
+                })?
+                .clone();
+            let client = sb
+                .client
+                .as_ref()
+                .ok_or_else(|| {
+                    capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_UNAVAILABLE,
+                        "agent client is None",
+                    )
+                })?
+                .clone();
             (existing_bdf, ch, client, sb.log.clone())
         };
 
@@ -1672,12 +1706,12 @@ impl SandBox {
                     backendfs_config: Some(backend.clone()),
                     ..Default::default()
                 };
-                let bdf = ch
-                    .lock()
-                    .await
-                    .add_fs(fs_config)
-                    .await
-                    .map_err(|e| format!("hot-add virtiofs {} failed:{}", tag, e))?;
+                let bdf = ch.lock().await.add_fs(fs_config).await.map_err(|e| {
+                    capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_DEVICE_FAILED,
+                        format!("hot-add virtiofs {} failed:{}", tag, e),
+                    )
+                })?;
 
                 // Short critical section #2: remember the device in this process
                 // so a pause or snapshot taken before the shim exits still
@@ -1731,7 +1765,10 @@ impl SandBox {
                     );
                 }
             }
-            return Err(format!("agent mount virtiofs {} failed:{}", tag, e));
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_MOUNT_FAILED,
+                format!("agent mount virtiofs {} failed:{}", tag, e),
+            ));
         }
 
         Ok(Utils::virtiofs_guest_base(tag))
@@ -1744,10 +1781,16 @@ impl SandBox {
         read_only: bool,
     ) -> CResult<Option<String>> {
         if !self.inited || !self.normal().await {
-            return Err("sandbox not running".to_string());
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_NOT_RUNNING,
+                "sandbox not running",
+            ));
         }
         if self.snapshot_is_frozen().await {
-            return Err("sandbox is frozen for snapshot".to_string());
+            return Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_FROZEN,
+                "sandbox is frozen for snapshot",
+            ));
         }
         let existing = self.conf.virtiofs.iter().find(|fs| fs.id == tag).map(|fs| {
             let (dir, backend_ro) = fs
@@ -1760,16 +1803,22 @@ impl SandBox {
         match existing {
             Some((dir, backend_ro, bdf)) if dir == shared_dir => {
                 if backend_ro && !read_only {
-                    return Err(format!(
-                        "virtiofs tag {} is shared read-only on host, cannot mount read-write",
-                        tag
+                    return Err(capabilities::coded_hotplug(
+                        capabilities::ERR_HOTPLUG_CONFLICT,
+                        format!(
+                            "virtiofs tag {} is shared read-only on host, cannot mount read-write",
+                            tag
+                        ),
                     ));
                 }
                 Ok(Some(bdf))
             }
-            Some((dir, _, _)) => Err(format!(
-                "virtiofs tag {} already shares {:?}, cannot re-share {:?}",
-                tag, dir, shared_dir
+            Some((dir, _, _)) => Err(capabilities::coded_hotplug(
+                capabilities::ERR_HOTPLUG_CONFLICT,
+                format!(
+                    "virtiofs tag {} already shares {:?}, cannot re-share {:?}",
+                    tag, dir, shared_dir
+                ),
             )),
             None => Ok(None),
         }
@@ -2590,6 +2639,7 @@ fn normalize_dns_for_agent(entry: &str) -> CResult<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::capabilities;
     use nix::sys::socket::{socketpair, AddressFamily, SockFlag, SockType};
     use oci_spec::runtime::SpecBuilder;
     use opentelemetry::trace::Status;
@@ -2952,6 +3002,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prepare_resource_derives_damon_monitor_region() {
+        let log = Log::default();
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), log, false, tx);
+        sb.conf.kernel = "ut_kernel".to_string();
+        sb.conf.vm_res.cpu = 2;
+        sb.conf.vm_res.memory = 4096;
+        sb.conf.product = PRODUCT_CUBEBOX.to_string();
+        sb.conf.extra_kernel_params = vec!["damon_reclaim.enabled=Y".to_string()];
+
+        let vm_config = sb.prepare_resource().await.unwrap();
+        let (want_start, want_end) =
+            crate::sandbox::kernel_cmdline::damon_monitor_region(4096u64 << 20).unwrap();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!((want_start, want_end), (4096, 5368709120));
+
+        assert!(vm_config
+            .cmdlines
+            .contains(&"damon_reclaim.enabled=Y".to_string()));
+        assert!(vm_config
+            .cmdlines
+            .contains(&format!("damon_reclaim.monitor_region_start={want_start}")));
+        assert!(vm_config
+            .cmdlines
+            .contains(&format!("damon_reclaim.monitor_region_end={want_end}")));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_resource_preserves_explicit_damon_monitor_region() {
+        let log = Log::default();
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), log, false, tx);
+        sb.conf.kernel = "ut_kernel".to_string();
+        sb.conf.vm_res.cpu = 2;
+        sb.conf.vm_res.memory = 4096;
+        sb.conf.product = PRODUCT_CUBEBOX.to_string();
+        sb.conf.extra_kernel_params = vec![
+            "damon_reclaim.enabled=Y".to_string(),
+            "damon_reclaim.monitor_region_start=1048576".to_string(),
+            "damon_reclaim.monitor_region_end=2097152".to_string(),
+        ];
+
+        let vm_config = sb.prepare_resource().await.unwrap();
+        let start_entries: Vec<_> = vm_config
+            .cmdlines
+            .iter()
+            .filter(|c| c.starts_with("damon_reclaim.monitor_region_start="))
+            .collect();
+        let end_entries: Vec<_> = vm_config
+            .cmdlines
+            .iter()
+            .filter(|c| c.starts_with("damon_reclaim.monitor_region_end="))
+            .collect();
+        assert_eq!(
+            start_entries,
+            vec!["damon_reclaim.monitor_region_start=1048576"]
+        );
+        assert_eq!(
+            end_entries,
+            vec!["damon_reclaim.monitor_region_end=2097152"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_resource_rejects_partial_damon_monitor_region() {
+        let log = Log::default();
+        let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
+        let mut sb = SandBox::new("ut".to_string(), log, false, tx);
+        sb.conf.kernel = "ut_kernel".to_string();
+        sb.conf.vm_res.cpu = 2;
+        sb.conf.vm_res.memory = 4096;
+        sb.conf.product = PRODUCT_CUBEBOX.to_string();
+        sb.conf.extra_kernel_params = vec![
+            "damon_reclaim.enabled=Y".to_string(),
+            "damon_reclaim.monitor_region_start=4096".to_string(),
+        ];
+
+        let err = sb.prepare_resource().await.unwrap_err();
+        assert!(err.contains("must be set together"), "{err}");
+    }
+
+    #[tokio::test]
     async fn test_prepare_resource_legacy_cgroup_mode_skips_unified_hierarchy() {
         let log = Log::default();
         let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
@@ -3134,10 +3266,12 @@ mod tests {
 
         let mut req = base.clone();
         req.tag = "a/b".to_string();
-        assert!(SandBox::hotplug_virtiofs(&sb, &req)
-            .await
-            .unwrap_err()
-            .contains("tag"));
+        let err = SandBox::hotplug_virtiofs(&sb, &req).await.unwrap_err();
+        assert!(
+            err.starts_with(capabilities::ERR_HOTPLUG_INVALID_ARGUMENT),
+            "{err}"
+        );
+        assert!(err.contains("tag"));
 
         let mut req = base.clone();
         req.shared_dir = String::new();
@@ -3204,11 +3338,12 @@ mod tests {
         );
 
         // Requesting read-write mount on a read-only host share is rejected.
-        assert!(sb
+        let err = sb
             .check_hotplug_virtiofs_ready("ro_tag", "/host/ro", false)
             .await
-            .unwrap_err()
-            .contains("read-only"));
+            .unwrap_err();
+        assert!(err.starts_with(capabilities::ERR_HOTPLUG_CONFLICT), "{err}");
+        assert!(err.contains("read-only"));
 
         // Re-sharing an existing tag with a different host directory is rejected.
         assert!(sb

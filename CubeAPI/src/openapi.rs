@@ -12,17 +12,18 @@ use utoipa::{
 use crate::{
     handlers,
     models::{
-        ApiError, BlockIoQosConfig, ConnectSandbox, ConnectSandboxV2, CreateSnapshotRequest,
-        CreateTemplateRequest, ForkError, ForkRequest, ForkResult, NetworkQosConfig, NewSandbox,
-        NewSandboxV2, NewVolume, NewVolumeV2, QosConfig, RebuildTemplateRequest, RefreshRequest,
-        ResumedSandbox, RollbackRequest, RollbackResponse, Sandbox, SandboxDetail, SandboxLogEntry,
-        SandboxLogs, SandboxLogsV2Response, SandboxState, SandboxVolumeMount,
-        SetTemplateAliasRequest, SetTimeoutRequest, SnapshotInfo, SnapshotListItem,
-        TemplateAliasLookupResponse, TemplateBuildJob, TemplateBuildStatus,
+        ApiError, AttachVolumeRequest, BlockIoQosConfig, ConnectSandbox, ConnectSandboxV2,
+        CreateSnapshotRequest, CreateTemplateRequest, ForkError, ForkRequest, ForkResult,
+        NetworkQosConfig, NewSandbox, NewSandboxV2, NewVolume, NewVolumeV2, QosConfig,
+        RebuildTemplateRequest, RefreshRequest, ResumedSandbox, RollbackRequest, RollbackResponse,
+        Sandbox, SandboxDetail, SandboxLogEntry, SandboxLogs, SandboxLogsV2Response, SandboxState,
+        SandboxVolumeMount, SetTemplateAliasRequest, SetTimeoutRequest, SnapshotInfo,
+        SnapshotListItem, TemplateAliasLookupResponse, TemplateBuildJob, TemplateBuildStatus,
         TemplateCompatAdoptResponseView, TemplateCompatMatrixView, TemplateCompatRowView,
         TemplateCompatSummaryView, TemplateDetail, TemplateLifecycle, TemplateLifecycleExec,
         TemplateLifecycleHook, TemplateNodeCompatView, TemplateSummary,
-        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeDetails,
+        UpdateSandboxNetworkRequest, Volume, VolumeAndToken, VolumeContentRequest,
+        VolumeContentUrls, VolumeDetails,
     },
 };
 
@@ -86,6 +87,7 @@ impl Modify for SecurityAddon {
         handlers::sandboxes::connect_sandbox_v2,
         handlers::sandboxes::get_sandbox_logs,
         handlers::sandboxes::get_sandbox_logs_v2,
+        handlers::sandboxes::attach_sandbox_volume,
         handlers::sandboxes::set_sandbox_timeout,
         handlers::sandboxes::update_sandbox_network,
         handlers::sandboxes::refresh_sandbox,
@@ -97,6 +99,7 @@ impl Modify for SecurityAddon {
         handlers::volumes::create_volume,
         handlers::volumes::create_volume_v2,
         handlers::volumes::get_volume,
+        handlers::volumes::volume_content_url,
         handlers::volumes::delete_volume
     ),
     components(schemas(
@@ -136,6 +139,7 @@ impl Modify for SecurityAddon {
         ConnectSandbox,
         ConnectSandboxV2,
         ResumedSandbox,
+        AttachVolumeRequest,
         SetTimeoutRequest,
         UpdateSandboxNetworkRequest,
         RefreshRequest,
@@ -154,6 +158,8 @@ impl Modify for SecurityAddon {
         NewVolumeV2,
         Volume,
         VolumeAndToken,
+        VolumeContentRequest,
+        VolumeContentUrls,
         VolumeDetails
     )),
     modifiers(&SecurityAddon),

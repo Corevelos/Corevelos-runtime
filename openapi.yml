@@ -158,7 +158,7 @@ paths:
         '408':
           description: The existing standard API request timeout expired before the synchronous delete completed
         '409':
-          description: Paused sandbox cannot be admitted for internal resume because node capacity or resource metadata is unavailable
+          description: Sandbox state conflicts with deletion
           content:
             application/json:
               schema:
@@ -170,7 +170,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: Sandbox is pausing, another lifecycle operation is in progress, the Cubelet RPC has too little remaining time, or its internal resume could not be completed
+          description: Sandbox is pausing, another lifecycle operation is in progress, or the Cubelet RPC has too little remaining time
           headers:
             Retry-After:
               schema:
@@ -272,6 +272,12 @@ paths:
                 $ref: '#/components/schemas/ExposedPortEndpoint'
         '400':
           description: Invalid container port
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: Host-port endpoint lookup is disabled (CUBE_API_ALLOW_GET_HOST_PORT is not enabled)
           content:
             application/json:
               schema:
@@ -537,7 +543,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '409':
-          description: Sandbox is already running
+          description: Sandbox is already running, or node capacity is insufficient to resume it
           content:
             application/json:
               schema:
@@ -649,6 +655,57 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '503':
           description: Filesystem-only support could not be verified; retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /sandboxes/{sandboxID}/volumes:
+    post:
+      tags:
+      - handlers::sandboxes
+      operationId: attach_sandbox_volume
+      summary: Attach a plugin volume to a running sandbox
+      description: |-
+        Mounts one existing plugin volume into a running sandbox. The same
+        volume, path, and readOnly flag can be sent again and succeeds. A
+        different path or flag is rejected. Pause, resume, and snapshot keep
+        the mount. There is no detach API.
+      parameters:
+      - name: sandboxID
+        in: path
+        description: Sandbox identifier
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AttachVolumeRequest'
+        required: true
+      responses:
+        '204':
+          description: Volume attached
+        '400':
+          description: Invalid volume id or path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Sandbox or volume not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Sandbox cannot accept the volume
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Unexpected backend error
           content:
             application/json:
               schema:
@@ -1589,6 +1646,71 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '500':
           description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+      security:
+      - apiKeyAuth: []
+  /volumes/{volumeID}/content-url:
+    post:
+      tags:
+      - handlers::volumes
+      summary: Presign object-store URLs for reading one volume path.
+      description: The client sends the returned URLs to the object store itself.
+      operationId: volume_content_url
+      parameters:
+      - name: volumeID
+        in: path
+        description: Identifier of the volume
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VolumeContentRequest'
+        required: true
+      responses:
+        '200':
+          description: Presigned URLs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VolumeContentUrls'
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: Authentication error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '501':
+          description: Volume driver does not support content access
           content:
             application/json:
               schema:
@@ -3274,6 +3396,25 @@ components:
           type:
           - string
           - 'null'
+    AttachVolumeRequest:
+      type: object
+      description: |-
+        Request body for POST /sandboxes/{sandboxID}/volumes.
+
+        `path` is an absolute container path below `/`. `readOnly` defaults to false.
+      required:
+      - volumeID
+      - path
+      properties:
+        volumeID:
+          type: string
+          description: Existing plugin volume id.
+        path:
+          type: string
+          description: Absolute mount path inside the sandbox, below `/`.
+        readOnly:
+          type: boolean
+          description: Mount the volume read-only. Defaults to false.
     SetTimeoutRequest:
       type: object
       description: Request body for POST /sandboxes/{id}/timeout
@@ -3781,6 +3922,52 @@ components:
           description: Auth token returned by the volume plugin. Empty string when not applicable.
         volumeID:
           type: string
+    VolumeContentRequest:
+      type: object
+      description: Request body of POST /volumes/{volumeID}/content-url.
+      required:
+      - op
+      - path
+      properties:
+        continuation:
+          type:
+          - string
+          - 'null'
+          description: Continuation token from the previous ListObjectsV2 page.
+        op:
+          type: string
+          description: '`read`, `stat` or `list`.'
+        path:
+          type: string
+          description: Path inside the volume; `/` is the volume root.
+        recursive:
+          type: boolean
+          description: List every key under the path instead of one level.
+    VolumeContentUrls:
+      type: object
+      description: |-
+        Presigned object-store URLs for one volume path. The client sends them to
+        the object store itself; volume bytes never pass through Cube.
+      required:
+      - urls
+      - expiresAt
+      properties:
+        expiresAt:
+          type: integer
+          format: int64
+          description: Unix seconds after which the URLs are rejected.
+        prefix:
+          type: string
+          description: Key prefix a `list` URL lists under.
+        urls:
+          type: object
+          description: |-
+            `file` (GET for read, HEAD for stat), `dir` (HEAD on the directory
+            marker) and `list` (ListObjectsV2), depending on `op`.
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
     VolumeDetails:
       type: object
       description: Single-volume GET response, including admission state when supplied by CubeMaster.

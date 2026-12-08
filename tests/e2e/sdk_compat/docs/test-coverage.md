@@ -187,7 +187,16 @@ service port (same pattern as `test_mask_request_host.py`), which makes them
 scheduler-placement independent: the CubeProxy route resolves cross-node via
 the host-port mapping, and same-node pairs exercise the in-software hairpin
 loopback while cross-node pairs traverse the wire, both satisfying the same
-assertions. Neither group needs public internet.
+assertions. Neither group needs public internet. Five cases need the
+deployment to set `CUBE_API_ALLOW_GET_HOST_PORT=true`: the three host-port
+mapping cases, the pause/resume endpoint case, and the paused-address-reuse
+case, which uses the exposed-port lookup to tell when a new sandbox got A's
+released address. With the default (off) a module fixture probes the lookup
+once, sees CubeAPI's gate 403, and skips all five before building the template
+or creating sandboxes. **This also drops the CubeProxy cross-tenant routing
+regression (paused-address reuse) on default deployments**, so the live E2E
+deployment should enable the switch. Only the gate's own 403 (naming
+`CUBE_API_ALLOW_GET_HOST_PORT`) skips; any other 403 fails the case.
 
 `cases/lifecycle/test_pause_resume_network.py` covers the same create-time
 policies after an SDK pause + connect resume:
@@ -240,6 +249,8 @@ This proves basic instance isolation, but it is not a concurrency stress test,
 resource contention test or multi-worker safety validation.
 
 ### 2.8 Volume
+
+`cases/volume/test_runtime_attach.py` attaches a plugin volume to a sandbox that is already running, through the CubeSandbox SDK `attach_volume` method. It checks an idempotent re-attach, path and read-only conflicts, rejection while paused, and that the mount and file survive resume, snapshot plus rollback, create-from-snapshot, and an OnFailure restart. A shim that does not declare the hotplug capability is not covered here; that check needs a binary swap on the node.
 
 `cases/volume/` covers Volume Plugin CRUD, sandbox bind/unbind and delete-while-bound behavior. It also verifies that one Volume can remain writable in one sandbox while a concurrent attachment is read-only in another sandbox, including read access and rejected create, write, rename and delete operations. These cases are CubeSandbox-only, default to the S3 driver, and run with `--run-e2e` unless `SDK_E2E_VOLUME_PLUGIN=false`.
 

@@ -14,10 +14,11 @@ use crate::{
     error::{AppError, AppResult},
     logging::{LogEvent, LogLevel},
     models::{
-        ApiError, ConnectSandbox, ConnectSandboxV2, ExposedPortEndpoint, ForkRequest, ForkResult,
-        ListSandboxesQuery, ListSandboxesV2Query, NewSandbox, NewSandboxV2, RefreshRequest,
-        ResumedSandbox, Sandbox, SandboxDetail, SandboxLogsQuery, SandboxLogsV2Query,
-        SandboxLogsV2Response, SetTimeoutRequest, UpdateSandboxNetworkRequest,
+        validate_attach_volume, ApiError, AttachVolumeRequest, ConnectSandbox, ConnectSandboxV2,
+        ExposedPortEndpoint, ForkRequest, ForkResult, ListSandboxesQuery, ListSandboxesV2Query,
+        NewSandbox, NewSandboxV2, RefreshRequest, ResumedSandbox, Sandbox, SandboxDetail,
+        SandboxLogsQuery, SandboxLogsV2Query, SandboxLogsV2Response, SetTimeoutRequest,
+        UpdateSandboxNetworkRequest,
     },
     state::AppState,
 };
@@ -34,6 +35,7 @@ use crate::{
     responses(
         (status = 200, description = "Exposed port endpoint", body = ExposedPortEndpoint),
         (status = 400, description = "Invalid container port", body = ApiError),
+        (status = 403, description = "Host-port endpoint lookup is disabled (CUBE_API_ALLOW_GET_HOST_PORT is not enabled)", body = ApiError),
         (status = 404, description = "Sandbox not found or port not exposed", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError),
     )
@@ -369,8 +371,8 @@ pub async fn fork_sandbox(
         (status = 204, description = "Sandbox deleted"),
         (status = 404, description = "Sandbox not found", body = ApiError),
         (status = 408, description = "The existing standard API request timeout expired before the synchronous delete completed"),
-        (status = 409, description = "Paused sandbox cannot be admitted for internal resume because node capacity or resource metadata is unavailable", body = ApiError),
-        (status = 503, description = "Sandbox is pausing, another lifecycle operation is in progress, the Cubelet RPC has too little remaining time, or its internal resume could not be completed", body = ApiError,
+        (status = 409, description = "Sandbox state conflicts with deletion", body = ApiError),
+        (status = 503, description = "Sandbox is pausing, another lifecycle operation is in progress, or the Cubelet RPC has too little remaining time", body = ApiError,
             headers(
                 ("Retry-After" = u64, description = "Seconds a client should wait before retrying DELETE")
             )
@@ -452,7 +454,7 @@ pub async fn pause_sandbox(
         (status = 201, description = "Sandbox resumed", body = Sandbox),
         (status = 400, description = "Invalid timeout value", body = ApiError),
         (status = 404, description = "Sandbox not found", body = ApiError),
-        (status = 409, description = "Sandbox is already running", body = ApiError),
+        (status = 409, description = "Sandbox is already running, or node capacity is insufficient to resume it", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError),
         (status = 503, description = "A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry", body = ApiError,
             headers(
@@ -679,6 +681,70 @@ pub async fn get_sandbox_logs_v2(
         )
         .await;
     Ok(Json(logs))
+}
+
+// ─── POST /sandboxes/:sandboxID/volumes ───────────────────────────────────────
+
+#[utoipa::path(
+    post,
+    path = "/sandboxes/{sandboxID}/volumes",
+    params(
+        ("sandboxID" = String, Path, description = "Sandbox identifier")
+    ),
+    request_body = AttachVolumeRequest,
+    responses(
+        (status = 204, description = "Volume attached"),
+        (status = 400, description = "Invalid volume id or path", body = ApiError),
+        (status = 404, description = "Sandbox or volume not found", body = ApiError),
+        (status = 409, description = "Sandbox cannot accept the volume", body = ApiError),
+        (status = 500, description = "Unexpected backend error", body = ApiError)
+    )
+)]
+pub async fn attach_sandbox_volume(
+    State(state): State<AppState>,
+    Path(sandbox_id): Path<String>,
+    Json(body): Json<AttachVolumeRequest>,
+) -> AppResult<impl IntoResponse> {
+    validate_attach_volume(&body).map_err(AppError::BadRequest)?;
+
+    state
+        .logger
+        .log(
+            LogEvent::new(LogLevel::Debug, "api.request")
+                .field("handler", "attach_sandbox_volume")
+                .field("sandbox_id", &sandbox_id)
+                .field("volume_id", &body.volume_id)
+                .field("path", &body.path),
+        )
+        .await;
+
+    state
+        .services
+        .sandboxes
+        .attach_volume(
+            &sandbox_id,
+            body.volume_id.trim(),
+            body.path.trim(),
+            body.read_only,
+        )
+        .await?;
+
+    tracing::info!(
+        sandbox_id = %sandbox_id,
+        volume_id = %body.volume_id,
+        path = %body.path,
+        "attach_sandbox_volume: success"
+    );
+    state
+        .logger
+        .log(
+            LogEvent::new(LogLevel::Info, "sandbox.volume.attached")
+                .field("sandbox_id", &sandbox_id)
+                .field("volume_id", &body.volume_id)
+                .field("path", &body.path),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ─── POST /sandboxes/:sandboxID/timeout ───────────────────────────────────────

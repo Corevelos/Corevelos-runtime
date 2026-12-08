@@ -38,6 +38,7 @@ import (
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/createid"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
@@ -529,8 +530,18 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		return rsp, nil
 	}
 
-	if sid := resumeFromPauseSandboxID(req); sid != "" {
-		release, rejected := s.cubeboxMgr.admitAndReserveResume(ctx, sid)
+	if constants.IsCubeRuntime(ctx) {
+		if err := createid.Assign(createInfo); err != nil {
+			rerr, _ := ret.FromError(err)
+			rsp.Ret = &errorcode.Ret{RetCode: rerr.Code(), RetMsg: rerr.Message()}
+			return rsp, nil
+		}
+		defer func() {
+			if createInfo.ResumeCapacityRejected {
+				rsp.ExtInfo[cubebox.ExtResumeCapacityRejected] = []byte("true")
+			}
+		}()
+		release, rejected := s.cubeboxMgr.admitAndReserve(ctx, createInfo)
 		if rejected != nil {
 			rsp.Ret.RetMsg = rejected.RetMsg
 			rsp.Ret.RetCode = rejected.RetCode
@@ -547,7 +558,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 			id = strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID])
 		}
 		if id == "" && constants.IsCubeRuntime(ctx) {
-			id = utils.GenerateID()
+			id = createInfo.SandboxID
 			if req.Annotations == nil {
 				req.Annotations = map[string]string{}
 			}
@@ -588,10 +599,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	if strings.Contains(rsp.Ret.RetMsg, "because File name too long") {
 		rsp.Ret.RetCode = errorcode.ErrorCode_SquashfsMountFailed
 	}
-	// Fallback restore when create failed without running failover (for example
-	// on PreConditionFailed after local.Create removed the PAUSED row). Both
-	// this path and failover's Destroy check PausedTombstoneGuard so neither can
-	// overwrite a row owned by a newer attempt.
+	// Restores the PAUSED tombstone if failover did not.
 	if !ret.IsSuccessCode(rsp.Ret.RetCode) && createInfo.PausedTombstone != nil {
 		if err := s.cubeboxMgr.restorePausedTombstone(ctx, createInfo.PausedTombstone,
 			createInfo.PausedTombstoneGuard); err != nil {
@@ -953,10 +961,12 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 	// Pause keep-tombstone / tombstone delete still owns the pause snap.
 	pauseSnapToGC := ""
 	abortedPauseSnapToGC := ""
+	restoreBaseToDetach := ""
 	if getErr == nil {
 		pauseSnapToGC = pauseSnapIDToGCOnDestroy(req, sb)
 		if sb != nil && !isPauseKeepTombstone(req) && !isPauseDeleteTombstone(req) {
 			abortedPauseSnapToGC = abortedPauseSnapshotID(sb)
+			restoreBaseToDetach = sb.RestoreBaseID()
 		}
 	}
 
@@ -974,6 +984,14 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			rsp.Ret.RetMsg = getErr.Error()
 			return rsp, nil
 		}
+		var tombstoneSnapID, tombstoneBackend string
+		if sb != nil {
+			tombstoneSnapID = stampedPauseSnapshotID(sb)
+			tombstoneBackend, _ = storageBackendFromAnnotations(req.GetAnnotations())
+			if b := pauseCatalogBackend(sb); b != "" {
+				tombstoneBackend = b
+			}
+		}
 		_ = runc.Clean(ctx, req.SandboxID)
 		if delErr := s.cubeboxMgr.cubeboxManger.Delete(ctx, &cubes.DeleteOption{CubeboxID: req.SandboxID}); delErr != nil {
 			rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
@@ -981,6 +999,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			return rsp, nil
 		}
 		s.cubeboxMgr.advancePausedTombstoneEpochIfTracked(req.SandboxID)
+		if tombstoneSnapID != "" {
+			s.detachPausedTombstoneMemoryAsync(ctx, tombstoneBackend, tombstoneSnapID, req.SandboxID)
+		}
 		rsp.Ret.RetCode = errorcode.ErrorCode_Success
 		rsp.Ret.RetMsg = "success"
 		return rsp, nil
@@ -1000,7 +1021,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 			_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, req.SandboxID)
 		}
 	}
-	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && (pauseSnapToGC != "" || abortedPauseSnapToGC != "") {
+	if rsp.Ret.RetCode == errorcode.ErrorCode_Success && (pauseSnapToGC != "" || abortedPauseSnapToGC != "" || restoreBaseToDetach != "") {
 		backend, _ := storageBackendFromAnnotations(req.GetAnnotations())
 		if sb != nil {
 			if b := pauseCatalogBackend(sb); b != "" {
@@ -1015,6 +1036,9 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 				clearAbortedPauseSnapshotStamp(sb)
 				_ = s.cubeboxMgr.cubeboxManger.SyncByID(ctx, req.SandboxID)
 			}
+		}
+		if restoreBaseToDetach != "" && restoreBaseToDetach != pauseSnapToGC {
+			s.bestEffortDetachSnapshotMemory(ctx, backend, restoreBaseToDetach, req.SandboxID)
 		}
 	}
 	return rsp, nil

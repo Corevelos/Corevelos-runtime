@@ -17,8 +17,9 @@ use crate::{
         CubeEgressRuleMatch, CubeHTTPGet, CubeLivenessProbe, CubeMasterClient, CubeMasterError,
         CubeNetworkConfig, CubeProbeHandler, CubeRestartStatus, CubeTCPSocket,
         DeleteSandboxRequest, ForkSandboxRequest, ListSandboxRequest, RestartBackoffConfig,
-        SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest, SandboxRefreshRequest,
-        SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest, VolumeSpec,
+        SandboxAttachVolumeRequest, SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest,
+        SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest,
+        VolumeSpec,
     },
     error::{AppError, AppResult},
     models::{
@@ -39,6 +40,9 @@ const RET_CODE_CONFLICT: i32 = 130409;
 /// state (e.g. a cold boot whose guest artifacts are missing on this node).
 /// It is a 409, not a server fault: retrying the same node cannot succeed.
 const RET_CODE_PRECONDITION: i32 = 130568;
+const RET_CODE_INVALID_PARAM: i32 = 130483;
+/// `errorcode.MasterUnavailable`: Redis lock or another dependency is down.
+const RET_CODE_UNAVAILABLE: i32 = 130503;
 const RET_CODE_TASK_STATE_INVALID: i32 = 130490;
 const RET_CODE_TASK_RESUME_FAILED: i32 = 130589;
 /// Sentinel for a fork result with neither sandbox nor ret (130502 is
@@ -86,6 +90,8 @@ pub struct SandboxService {
     cubemaster: CubeMasterClient,
     instance_type: String,
     sandbox_domain: String,
+    /// See `ServerConfig::allow_get_host_port`; false unless enabled.
+    allow_get_host_port: bool,
 }
 
 impl SandboxService {
@@ -98,7 +104,13 @@ impl SandboxService {
             cubemaster,
             instance_type,
             sandbox_domain,
+            allow_get_host_port: false,
         }
+    }
+
+    pub fn with_allow_get_host_port(mut self, allow: bool) -> Self {
+        self.allow_get_host_port = allow;
+        self
     }
 
     pub async fn list(
@@ -383,11 +395,21 @@ impl SandboxService {
         sandbox_id: &str,
         container_port: i32,
     ) -> AppResult<crate::models::ExposedPortEndpoint> {
+        // Port validation is independent of the deployment's feature gate.
         if container_port <= 0 {
             return Err(AppError::BadRequest(format!(
                 "containerPort {} is invalid",
                 container_port
             )));
+        }
+        // A disabled deployment answers every valid lookup the same way and
+        // never asks CubeMaster.
+        if !self.allow_get_host_port {
+            return Err(AppError::Forbidden(
+                "host-port endpoint lookup is disabled on this deployment \
+                 (CUBE_API_ALLOW_GET_HOST_PORT=false)"
+                    .to_string(),
+            ));
         }
         let resp = self
             .cubemaster
@@ -948,6 +970,33 @@ impl SandboxService {
         }
     }
 
+    /// Mount one existing plugin volume into a running sandbox.
+    pub async fn attach_volume(
+        &self,
+        sandbox_id: &str,
+        volume_id: &str,
+        container_path: &str,
+        read_only: bool,
+    ) -> AppResult<()> {
+        let req = SandboxAttachVolumeRequest {
+            request_id: new_request_id(),
+            sandbox_id: sandbox_id.to_string(),
+            instance_type: self.instance_type.clone(),
+            volume_id: volume_id.to_string(),
+            container_path: container_path.to_string(),
+            read_only,
+        };
+        let resp = self
+            .cubemaster
+            .attach_sandbox_volume(&req)
+            .await
+            .map_err(|e| map_attach_volume_err(e, sandbox_id))?;
+        resp.ret
+            .into_result()
+            .map_err(|e| map_attach_volume_err(e, sandbox_id))?;
+        Ok(())
+    }
+
     pub async fn set_timeout(&self, sandbox_id: &str, timeout: i32) -> AppResult<()> {
         let req = SandboxTimeoutRequest {
             request_id: new_request_id(),
@@ -1344,6 +1393,41 @@ fn internal_error(error: impl std::fmt::Display) -> AppError {
 // parse_response converts every non-success ret_code into CubeMasterError::Api before
 // the envelope reaches the caller, so a rejection of the client's own input has to be
 // classified here — the ret.into_result()/ensure_* checks never observe it.
+fn map_attach_volume_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
+    match e {
+        CubeMasterError::Api { ret_code, ret_msg }
+            if ret_code == RET_CODE_NOT_FOUND || ret_code == RET_CODE_NOT_FOUND_AT_CUBELET =>
+        {
+            let detail = if ret_msg.trim().is_empty() {
+                format!("sandbox {sandbox_id} not found")
+            } else {
+                ret_msg
+            };
+            AppError::NotFound(detail)
+        }
+        CubeMasterError::Api { ret_code, ret_msg }
+            if ret_code == RET_CODE_CONFLICT || ret_code == RET_CODE_PRECONDITION =>
+        {
+            let detail = if ret_msg.trim().is_empty() {
+                format!("sandbox {sandbox_id} cannot attach the volume")
+            } else {
+                ret_msg
+            };
+            AppError::Conflict(detail)
+        }
+        CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_INVALID_PARAM => {
+            AppError::BadRequest(ret_msg)
+        }
+        CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_UNAVAILABLE => {
+            AppError::ServiceUnavailable {
+                message: ret_msg,
+                retry_after: 1,
+            }
+        }
+        other => params_error_or_internal(other),
+    }
+}
+
 fn params_error_or_internal(e: CubeMasterError) -> AppError {
     if let CubeMasterError::Api { ret_code, ret_msg } = &e {
         if *ret_code == RET_CODE_PRECONDITION {
@@ -2344,6 +2428,22 @@ mod tests {
         )
     }
 
+    // Build through the production config -> AppServices path so these tests
+    // also cover forwarding ServerConfig::allow_get_host_port to the service.
+    async fn spawn_app_services(app: Router, allow: bool) -> crate::services::AppServices {
+        let config = crate::config::ServerConfig {
+            allow_get_host_port: allow,
+            ..Default::default()
+        };
+        crate::services::AppServices::new(
+            &config,
+            CubeMasterClient::new(
+                crate::services::test_support::serve(app).await,
+                reqwest::Client::new(),
+            ),
+        )
+    }
+
     fn ret_envelope(ret_code: i32, ret_msg: &str) -> Json<Value> {
         Json(serde_json::json!({
             "requestID": "req-1",
@@ -2389,6 +2489,94 @@ mod tests {
 
     fn params_error_reason() -> &'static str {
         r#""host-mount" entry[0]: hostPath "/tmp" is not within an allowed mount prefix"#
+    }
+
+    /// Fake CubeMaster answering exposed-port lookups with a host_port
+    /// endpoint; counts how often it was asked.
+    fn exposed_port_cubemaster(calls: Arc<std::sync::atomic::AtomicUsize>) -> Router {
+        Router::new().route(
+            "/cube/sandbox/info",
+            get(move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "RequestID": "req-1",
+                        "ret": { "ret_code": 0, "ret_msg": "" },
+                        "data": [{
+                            "sandbox_id": "sbx-1",
+                            "status": 1,
+                            "host_id": "host-1",
+                            "template_id": "tpl-1",
+                            "host_ip": "10.0.0.1",
+                            "sandbox_ip": "192.168.0.5",
+                            "exposed_port_endpoint": "10.0.0.1:20001",
+                            "exposed_port_mode": "host_port",
+                            "exposed_port_host_port": 20001
+                        }]
+                    }))
+                }
+            }),
+        )
+    }
+
+    // The host-port endpoint is off unless the deployment opts in: a valid
+    // lookup answers 403 without asking CubeMaster.
+    #[tokio::test]
+    async fn exposed_port_endpoint_is_forbidden_when_disabled() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), false)
+            .await
+            .sandboxes;
+
+        let err = service
+            .get_exposed_port_endpoint("sbx-1", 8080)
+            .await
+            .expect_err("lookup must be refused while disabled");
+        assert!(
+            matches!(err, AppError::Forbidden(ref m) if m.contains("CUBE_API_ALLOW_GET_HOST_PORT")),
+            "expected Forbidden naming the switch, got {err:?}"
+        );
+        assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn exposed_port_endpoint_validates_port_regardless_of_gate() {
+        for allowed in [false, true] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), allowed)
+                .await
+                .sandboxes;
+            for port in [0, -1] {
+                let err = service
+                    .get_exposed_port_endpoint("sbx-1", port)
+                    .await
+                    .expect_err("an invalid port is always a bad request");
+                assert!(
+                    matches!(err, AppError::BadRequest(ref m) if m.contains("containerPort")),
+                    "allowed={allowed} port={port}: got {err:?}"
+                );
+                assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn exposed_port_endpoint_is_returned_when_allowed() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = spawn_app_services(exposed_port_cubemaster(calls.clone()), true)
+            .await
+            .sandboxes;
+
+        let endpoint = service
+            .get_exposed_port_endpoint("sbx-1", 8080)
+            .await
+            .expect("endpoint");
+        assert_eq!(endpoint.endpoint, "10.0.0.1:20001");
+        assert_eq!(endpoint.host_port, Some(20001));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2608,6 +2796,21 @@ mod tests {
             Err(AppError::BadRequest(message)) => assert!(message.len() < 200, "got: {message}"),
             other => panic!("expected a bad request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resume_metadata_failure_remains_internal() {
+        let reason =
+            "resource admission unavailable: sandbox metadata could not be read or validated";
+        let err =
+            super::ensure_update_result(130553, reason.to_string(), "sandbox", "cannot resume")
+                .expect_err(
+                    "unreadable admission metadata must not be treated as capacity exhaustion",
+                );
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[tokio::test]

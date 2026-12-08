@@ -1320,6 +1320,46 @@ pub struct SetTimeoutRequest {
     pub timeout: i32,
 }
 
+/// Request body for POST /sandboxes/{id}/volumes.
+///
+/// Mounts one existing plugin volume into a running sandbox. The same volume
+/// at the same path and read-only flag is success; a different path or flag
+/// is rejected by CubeMaster.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct AttachVolumeRequest {
+    #[serde(rename = "volumeID")]
+    pub volume_id: String,
+    /// Absolute container path below `/`.
+    pub path: String,
+    #[serde(rename = "readOnly", default)]
+    pub read_only: bool,
+}
+
+/// Rejects a volume id or mount path CubeMaster would refuse, so the public
+/// API returns 400 before the node call.
+pub fn validate_attach_volume(req: &AttachVolumeRequest) -> Result<(), String> {
+    let volume_id = req.volume_id.trim();
+    if volume_id.is_empty()
+        || volume_id.len() > 128
+        || volume_id == "."
+        || volume_id == ".."
+        || volume_id.contains('/')
+        || volume_id.contains('\0')
+        || volume_id.chars().any(char::is_whitespace)
+    {
+        return Err("invalid volume id".to_string());
+    }
+    let path = req.path.trim();
+    if !path.starts_with('/')
+        || path == "/"
+        || path.contains('\0')
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err("container path must be an absolute path below /".to_string());
+    }
+    Ok(())
+}
+
 /// Validates the timeout value for SetTimeoutRequest.
 ///
 /// Accepts:
@@ -2717,6 +2757,36 @@ pub struct VolumeDetails {
     pub in_flight_creates: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleting: Option<bool>,
+}
+
+/// Request body of POST /volumes/{volumeID}/content-url.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct VolumeContentRequest {
+    /// `read`, `stat` or `list`.
+    pub op: String,
+    /// Path inside the volume; `/` is the volume root.
+    pub path: String,
+    /// List every key under the path instead of one level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recursive: bool,
+    /// Continuation token from the previous ListObjectsV2 page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
+}
+
+/// Presigned object-store URLs for one volume path. The client sends them to
+/// the object store itself; volume bytes never pass through Cube.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct VolumeContentUrls {
+    /// `file` (GET for read, HEAD for stat), `dir` (HEAD on the directory
+    /// marker) and `list` (ListObjectsV2), depending on `op`.
+    pub urls: HashMap<String, String>,
+    /// Key prefix a `list` URL lists under.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    /// Unix seconds after which the URLs are rejected.
+    #[serde(rename = "expiresAt", alias = "expires_at")]
+    pub expires_at: i64,
 }
 
 /// Exposed-port endpoint returned by GET /sandboxes/{sandboxID}/exposed-ports/{containerPort}.

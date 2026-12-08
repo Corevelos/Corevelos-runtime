@@ -215,7 +215,9 @@ export default withMermaid(defineConfig({
                   text: 'Cross-Node Migration',
                   collapsed: true,
                   items: [
-                    { text: 'Requirements', link: '/guide/cross-node-snapshot/requirements' },
+                    { text: 'Migration Overview', link: '/guide/cross-node-snapshot/requirements' },
+                    { text: 'Cubestor Service', link: '/guide/cross-node-snapshot/cubestor' },
+                    { text: 'Cubestor Shared Backend Plugins', link: '/guide/cross-node-snapshot/cubestor-plugins' },
                     { text: 'JuiceFS Service', link: '/guide/cross-node-snapshot/juicefs' },
                     { text: 'CubeS3lvol Service (Deprecated)', link: '/guide/cross-node-snapshot/cubes3lvol' }
                   ]
@@ -291,6 +293,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: 'Soft-delete Purge', link: '/guide/soft-delete-purge' },
+                { text: 'Guest Memory Reclaim', link: '/guide/memory-reclaim' },
                 { text: 'Component multi-version', link: '/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/guide/redis-cluster' }
               ]
@@ -375,6 +378,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: 'Architecture Overview', link: '/architecture/overview' },
                 { text: 'JuiceFS Storage Architecture', link: '/architecture/juicefs-storage' },
+                { text: 'Cubestor Storage Architecture', link: '/architecture/cubestor-storage' },
                 { text: 'CubeVS Network Model', link: '/architecture/network' }
               ]
             }
@@ -466,7 +470,9 @@ export default withMermaid(defineConfig({
                   text: '跨机迁移',
                   collapsed: true,
                   items: [
-                    { text: '跨机条件', link: '/zh/guide/cross-node-snapshot/requirements' },
+                    { text: '跨机迁移说明', link: '/zh/guide/cross-node-snapshot/requirements' },
+                    { text: 'Cubestor 服务配置', link: '/zh/guide/cross-node-snapshot/cubestor' },
+                    { text: 'Cubestor 共享后端插件', link: '/zh/guide/cross-node-snapshot/cubestor-plugins' },
                     { text: 'JuiceFS 服务配置', link: '/zh/guide/cross-node-snapshot/juicefs' },
                     { text: 'CubeS3lvol 服务配置（即将废弃）', link: '/zh/guide/cross-node-snapshot/cubes3lvol' }
                   ]
@@ -542,6 +548,7 @@ export default withMermaid(defineConfig({
                   ]
                 },
                 { text: '软删除数据清理', link: '/zh/guide/soft-delete-purge' },
+                { text: 'Guest 内存回收配置', link: '/zh/guide/memory-reclaim' },
                 { text: '组件多版本', link: '/zh/guide/component-multiversion' },
                 { text: 'Redis Cluster', link: '/zh/guide/redis-cluster' }
               ]
@@ -626,6 +633,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: '架构概览 (Overview)', link: '/zh/architecture/overview' },
                 { text: 'JuiceFS 跨机存储架构', link: '/zh/architecture/juicefs-storage' },
+                { text: 'Cubestor 跨机存储架构', link: '/zh/architecture/cubestor-storage' },
                 { text: 'CubeVS 网络模型', link: '/zh/architecture/network' }
               ]
             }

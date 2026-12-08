@@ -502,7 +502,7 @@ kubectl get secret -n cube-system \
   3. 重启后加载并持久化 `kvm_pvm` 模块：
 
   ```bash
-  uname -r               # 期望包含 opencloudos9.cubesandbox.pvm.host
+  uname -r               # 期望包含 cubesandbox
   modprobe kvm_pvm
   echo 'kvm_pvm' > /etc/modules-load.d/kvm-pvm.conf
   ls -la /dev/kvm
@@ -752,7 +752,7 @@ df -T /data/cubelet            # 期望文件系统为 xfs
 ls -la /dev/kvm                # 期望存在且可读写
 
 # 仅 PVM 虚拟机需要核对以下三项：
-uname -r                       # 期望包含 opencloudos9.cubesandbox.pvm.host
+uname -r                       # 期望包含 cubesandbox
 lsmod | grep kvm_pvm           # 期望已加载 kvm_pvm
 grep CUBE_PVM_ENABLE /usr/local/services/cubetoolbox/.one-click.env   # 期望 =1
 ```
@@ -963,7 +963,7 @@ helmTest:
 | 镜像 | 默认引用 | `.env` 覆盖变量 | 说明 |
 | --- | --- | --- | --- |
 | `cube-egress` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress:<tag>` | `CUBE_SANDBOX_CUBE_EGRESS_IMAGE` | **必需**（每台计算节点运行透明出站代理）；可在解压后的发布包根目录执行 `jq -r '.components["cube-egress"].version' release-manifest.json`（或 `grep -A2 '"cube-egress"' release-manifest.json`）查看精确 `<tag>` |
-| `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.1` | 仅在开启 `ONE_CLICK_ENABLE_JFS=1` 时需要 | 启用 JuiceFS 跨机快照时才需准备 |
+| `juicefs` | `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2` | 仅在开启 `ONE_CLICK_ENABLE_JFS=1` 时需要 | 启用 JuiceFS 跨机快照时才需准备 |
 
 提供计算节点镜像有两种方式，任选其一：
 
