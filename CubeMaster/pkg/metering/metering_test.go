@@ -169,19 +169,21 @@ func TestLifecycleTruthIdempotencyAndOSSFormats(t *testing.T) {
 		t.Errorf("terminated_at = %v, want %v", view.TerminatedAt, tKill)
 	}
 
-	// 3. Query cursor pagination across all 5 unique events (duplicate create deduplicated!)
+	// 3. Query cursor pagination across all 7 unique events:
+	//    created (duplicate create deduplicated!), flushed running window before pause,
+	//    paused, resumed, checkpoint, flushed running window before terminate, terminated.
 	p1, err := svc.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 2, Format: FormatCloudEvents})
 	if err != nil {
 		t.Fatalf("QueryEvents p1: %v", err)
 	}
-	if len(p1.Events) != 2 || !p1.HasMore || p1.LatestSeq < 5 {
+	if len(p1.Events) != 2 || !p1.HasMore || p1.LatestSeq < 7 {
 		t.Fatalf("p1 unexpected: len=%d hasMore=%v latest=%d", len(p1.Events), p1.HasMore, p1.LatestSeq)
 	}
 	p2, err := svc.QueryEvents(ctx, EventQuery{AfterSeq: p1.NextCursor, Limit: 10, Format: FormatOpenMeter})
 	if err != nil {
 		t.Fatalf("QueryEvents p2: %v", err)
 	}
-	if len(p2.Events) != 3 || p2.HasMore || p2.NextCursor != p1.LatestSeq {
+	if len(p2.Events) != 5 || p2.HasMore || p2.NextCursor != p1.LatestSeq {
 		t.Fatalf("p2 unexpected: len=%d hasMore=%v next=%d latest=%d", len(p2.Events), p2.HasMore, p2.NextCursor, p1.LatestSeq)
 	}
 
@@ -651,7 +653,9 @@ func TestIngestNodeSnapshot_SkipsPausedComputeAndPreservesDiscoveredPausedState(
 		t.Fatalf("discovered paused sandbox state = %q, want %q", discovered.State, StatePaused)
 	}
 
-	// Neither paused sandbox may emit any compute usage CloudEvent.
+	// Neither paused sandbox may emit any compute usage CloudEvent for paused time.
+	// The 5s running tail flushed by RecordPause for sbx-known-paused is expected,
+	// while the paused snapshot at now+20s must emit zero compute usage events.
 	evs, err := svc.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 50, Format: FormatCloudEvents})
 	if err != nil {
 		t.Fatalf("QueryEvents: %v", err)
@@ -661,8 +665,244 @@ func TestIngestNodeSnapshot_SkipsPausedComputeAndPreservesDiscoveredPausedState(
 		if !ok {
 			continue
 		}
-		if ce.Type == TypeUsageCompute {
-			t.Fatalf("unexpected compute usage event emitted for paused sandbox: %+v", ce)
+		if ce.Type != TypeUsageCompute {
+			continue
 		}
+		if ce.CubeSandboxID == "sbx-discovered-paused" {
+			t.Fatalf("unexpected compute usage event emitted for discovered paused sandbox: %+v", ce)
+		}
+		if ce.Data["flush_reason"] != "pause" || ce.Time.After(now.Add(5*time.Second)) {
+			t.Fatalf("unexpected compute usage event emitted during paused period: %+v", ce)
+		}
+	}
+}
+
+func TestPauseResumeNeverBillsPausedDurationAndFlushesTail(t *testing.T) {
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	svc := NewService(ServiceOptions{Store: st, Now: func() time.Time { return now }})
+	ctx := context.Background()
+
+	if err := svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-pr", InstanceType: "cubebox", CPUMilli: 2000, MemoryMB: 2048, DiskSizeMB: 4096,
+		Metadata: map[string]string{"corevelos.owner": "tenant-pr"}, OccurredAt: now,
+	}); err != nil {
+		t.Fatalf("RecordCreate: %v", err)
+	}
+
+	// First tick at +15s
+	t15 := now.Add(15 * time.Second)
+	_ = svc.IngestNodeSnapshot(ctx, "node-1", "10.0.0.1", NodeMeteringSnapshot{
+		NodeID: "node-1", CollectedAt: t15,
+		Compute: []SandboxComputeMetrics{{SandboxID: "sbx-pr", State: "running"}},
+	})
+
+	// Pause at +25s -> must flush the remaining 10s tail!
+	tPause := now.Add(25 * time.Second)
+	if err := svc.RecordPause(ctx, "sbx-pr", "api", tPause); err != nil {
+		t.Fatalf("RecordPause: %v", err)
+	}
+
+	// Resume 2 hours later, then poll 15s after resume -> MUST bill ONLY 15s, NOT 7215s!
+	tResume := tPause.Add(2 * time.Hour)
+	if err := svc.RecordResume(ctx, "sbx-pr", "api", tResume); err != nil {
+		t.Fatalf("RecordResume: %v", err)
+	}
+	tPost := tResume.Add(15 * time.Second)
+	_ = svc.IngestNodeSnapshot(ctx, "node-1", "10.0.0.1", NodeMeteringSnapshot{
+		NodeID: "node-1", CollectedAt: tPost,
+		Compute: []SandboxComputeMetrics{{SandboxID: "sbx-pr", State: "running"}},
+	})
+
+	evs, err := svc.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 50, EventType: TypeUsageCompute, Format: FormatCloudEvents})
+	if err != nil {
+		t.Fatalf("QueryEvents: %v", err)
+	}
+	if len(evs.Events) != 3 {
+		t.Fatalf("expected 3 compute events (15s tick + 10s pause flush + 15s post-resume), got %d", len(evs.Events))
+	}
+	wantSecs := []float64{15, 10, 15}
+	for i, raw := range evs.Events {
+		ce := raw.(CloudEvent)
+		got, _ := ce.Data["window_seconds"].(float64)
+		if got != wantSecs[i] {
+			t.Fatalf("compute event[%d] window_seconds = %v, want %v (data=%+v)", i, got, wantSecs[i], ce.Data)
+		}
+	}
+}
+
+func TestCubeMasterRestartDoesNotDoubleBillComputeOrNetwork(t *testing.T) {
+	st := newTestStore(t)
+	t0 := time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)
+	svc1 := NewService(ServiceOptions{Store: st, Now: func() time.Time { return t0 }})
+	ctx := context.Background()
+
+	_ = svc1.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-rst", InstanceType: "cubebox", CPUMilli: 1000, MemoryMB: 1024, DiskSizeMB: 2048,
+		Metadata: map[string]string{"corevelos.owner": "tenant-rst"}, OccurredAt: t0,
+	})
+
+	// Poll at +1 hour before restart
+	t1h := t0.Add(1 * time.Hour)
+	_ = svc1.IngestNodeSnapshot(ctx, "node-1", "10.0.0.1", NodeMeteringSnapshot{
+		NodeID: "node-1", CollectedAt: t1h,
+		Compute: []SandboxComputeMetrics{{
+			SandboxID:   "sbx-rst",
+			State:       "running",
+			HostSandbox: &HostSandboxComputeMetrics{Availability: "available", CPUUsageTotalNS: 10_000},
+		}},
+		Network: NodeNetworkMetrics{
+			Status: NetworkStatusAvailable,
+			Sandboxes: []SandboxNetworkUsage{{
+				SandboxID: "sbx-rst", IngressBytes: 1000, EgressBytes: 5000,
+			}},
+		},
+	})
+
+	// Simulate CubeMaster process restart: brand new Service with empty in-memory maps over same Store!
+	svc2 := NewService(ServiceOptions{Store: st, Now: func() time.Time { return t1h.Add(15 * time.Second) }})
+	tAfter := t1h.Add(15 * time.Second)
+	_ = svc2.IngestNodeSnapshot(ctx, "node-1", "10.0.0.1", NodeMeteringSnapshot{
+		NodeID: "node-1", CollectedAt: tAfter,
+		Compute: []SandboxComputeMetrics{{
+			SandboxID:   "sbx-rst",
+			State:       "running",
+			HostSandbox: &HostSandboxComputeMetrics{Availability: "available", CPUUsageTotalNS: 12_000},
+		}},
+		Network: NodeNetworkMetrics{
+			Status: NetworkStatusAvailable,
+			Sandboxes: []SandboxNetworkUsage{{
+				SandboxID: "sbx-rst", IngressBytes: 1200, EgressBytes: 5500,
+			}},
+		},
+	})
+
+	computeEvs, _ := svc2.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 20, EventType: TypeUsageCompute, Format: FormatCloudEvents})
+	if len(computeEvs.Events) != 2 {
+		t.Fatalf("expected 2 compute events, got %d", len(computeEvs.Events))
+	}
+	secondCompute := computeEvs.Events[1].(CloudEvent)
+	if sec := secondCompute.Data["window_seconds"].(float64); sec != 15 {
+		t.Fatalf("post-restart compute window_seconds = %v, want 15 (must not re-bill 3615s from StartedAt)", sec)
+	}
+
+	netEvs, _ := svc2.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 20, EventType: TypeUsageNetwork, Format: FormatCloudEvents})
+	if len(netEvs.Events) != 2 {
+		t.Fatalf("expected 2 network events, got %d", len(netEvs.Events))
+	}
+	secondNet := netEvs.Events[1].(CloudEvent)
+	if eg := secondNet.Data["egress_bytes_delta"].(float64); eg != 500 {
+		t.Fatalf("post-restart egress_bytes_delta = %v, want 500 (must not re-bill 5500 cumulative)", eg)
+	}
+}
+
+func TestShortLivedFlushAndPostTerminateIdempotency(t *testing.T) {
+	st := newTestStore(t)
+	t0 := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+	svc := NewService(ServiceOptions{Store: st, Now: func() time.Time { return t0 }})
+	ctx := context.Background()
+
+	_ = svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-short", InstanceType: "cubebox", CPUMilli: 1000, MemoryMB: 512, DiskSizeMB: 1024,
+		Metadata: map[string]string{"corevelos.owner": "tenant-short"}, OccurredAt: t0,
+	})
+	// Terminate after 7 seconds (before any 15s poll!)
+	t7 := t0.Add(7 * time.Second)
+	if err := svc.RecordTerminate(ctx, "sbx-short", "user_kill", t7); err != nil {
+		t.Fatalf("RecordTerminate(1): %v", err)
+	}
+	// Duplicate terminate call (e.g. StopTenant calling after destroy hook) must be a no-op!
+	if err := svc.RecordTerminate(ctx, "sbx-short", "duplicate", t7.Add(2*time.Second)); err != nil {
+		t.Fatalf("RecordTerminate(2): %v", err)
+	}
+	// Stale post-terminate snapshot must emit zero storage/network events!
+	_ = svc.IngestNodeSnapshot(ctx, "node-1", "10.0.0.1", NodeMeteringSnapshot{
+		NodeID: "node-1", CollectedAt: t7.Add(5 * time.Second),
+		Storage: NodeStorageMetrics{
+			Status:    StorageStatusMeasured,
+			Sandboxes: map[string]SandboxStorageUsage{"sbx-short": {Basis: BasisMeasured, EphemeralRootfsBytes: 1024 * 1024}},
+		},
+		Network: NodeNetworkMetrics{
+			Status:    NetworkStatusAvailable,
+			Sandboxes: []SandboxNetworkUsage{{SandboxID: "sbx-short", IngressBytes: 9999, EgressBytes: 9999}},
+		},
+	})
+
+	compEvs, _ := svc.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 20, EventType: TypeUsageCompute, Format: FormatCloudEvents})
+	if len(compEvs.Events) != 1 || compEvs.Events[0].(CloudEvent).Data["window_seconds"].(float64) != 7 {
+		t.Fatalf("expected 1 flushed 7s compute event, got %+v", compEvs.Events)
+	}
+	termEvs, _ := svc.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 20, EventType: TypeSandboxTerminated, Format: FormatCloudEvents})
+	if len(termEvs.Events) != 1 {
+		t.Fatalf("expected exactly 1 terminated event, got %d", len(termEvs.Events))
+	}
+	netEvs, _ := svc.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 20, EventType: TypeUsageNetwork, Format: FormatCloudEvents})
+	if len(netEvs.Events) != 0 {
+		t.Fatalf("expected 0 post-terminate network events, got %d", len(netEvs.Events))
+	}
+	stoEvs, _ := svc.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 20, EventType: TypeUsageStorage, Format: FormatCloudEvents})
+	if len(stoEvs.Events) != 0 {
+		t.Fatalf("expected 0 post-terminate storage events, got %d", len(stoEvs.Events))
+	}
+}
+
+func TestDiscoveryRaceMergesSpecAndStorageEmitsWindowSeconds(t *testing.T) {
+	st := newTestStore(t)
+	t0 := time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC)
+	svc := NewService(ServiceOptions{Store: st, Now: func() time.Time { return t0 }})
+	ctx := context.Background()
+
+	// Telemetry discovers sandbox BEFORE RecordCreate finishes!
+	_ = svc.IngestNodeSnapshot(ctx, "node-1", "10.0.0.1", NodeMeteringSnapshot{
+		NodeID: "node-1", CollectedAt: t0,
+		Compute: []SandboxComputeMetrics{{SandboxID: "sbx-race", State: "running"}},
+	})
+	// Authoritative RecordCreate arrives 1s later and MUST populate CPU/RAM/Disk/Tenant/HardDeadline.
+	if err := svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-race", InstanceType: "cubebox", CPUMilli: 2000, MemoryMB: 2048, DiskSizeMB: 8192,
+		HardMaxLifetimeSeconds: 10800,
+		Metadata:               map[string]string{"corevelos.owner": "tenant-race"},
+		OccurredAt:             t0.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("RecordCreate: %v", err)
+	}
+
+	view, err := svc.GetSandboxView(ctx, "sbx-race")
+	if err != nil {
+		t.Fatalf("GetSandboxView: %v", err)
+	}
+	if view.AllocatedCPUMilli != 2000 || view.AllocatedMemoryMB != 2048 || view.DeclaredDiskSizeMB != 8192 || view.TenantID != "tenant-race" || view.HardDeadlineAt == nil {
+		t.Fatalf("RecordCreate failed to merge authoritative spec over discovered stub: %+v", view)
+	}
+
+	// Storage snapshot at +60s must emit window_seconds = 60!
+	_ = svc.IngestNodeSnapshot(ctx, "node-1", "10.0.0.1", NodeMeteringSnapshot{
+		NodeID: "node-1", CollectedAt: t0.Add(60 * time.Second),
+		Storage: NodeStorageMetrics{
+			Status:    StorageStatusMeasured,
+			Sandboxes: map[string]SandboxStorageUsage{"sbx-race": {Basis: BasisMeasured, EphemeralRootfsBytes: 256 * 1024 * 1024}},
+		},
+	})
+	stoEvs, _ := svc.QueryEvents(ctx, EventQuery{AfterSeq: 0, Limit: 20, EventType: TypeUsageStorage, Format: FormatCloudEvents})
+	if len(stoEvs.Events) != 1 {
+		t.Fatalf("expected 1 storage event, got %d", len(stoEvs.Events))
+	}
+	if ws := stoEvs.Events[0].(CloudEvent).Data["window_seconds"].(float64); ws != 60 {
+		t.Fatalf("storage window_seconds = %v, want 60", ws)
+	}
+
+	// StopTenant must preserve existing HardMaxLifetimeSeconds policy.
+	_ = st.UpsertPolicy(ctx, &EnforcementPolicyRow{
+		ScopeType: ScopeTenant, ScopeID: "tenant-race", HardMaxLifetimeSeconds: 3600, Reason: "trial_cap",
+	})
+	_, err = svc.StopTenant(ctx, "tenant-race", TenantStopRequest{
+		Action: "pause_lock", FreezeNewCreates: true, FreezeResumes: true, Reason: "depleted",
+	})
+	if err != nil {
+		t.Fatalf("StopTenant: %v", err)
+	}
+	pol, err := st.GetPolicy(ctx, ScopeTenant, "tenant-race")
+	if err != nil || pol.HardMaxLifetimeSeconds != 3600 || !pol.FreezeNewCreates || !pol.FreezeResumes {
+		t.Fatalf("StopTenant clobbered policy HardMaxLifetimeSeconds: %+v (err=%v)", pol, err)
 	}
 }

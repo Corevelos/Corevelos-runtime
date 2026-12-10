@@ -114,6 +114,11 @@ func (r *Resumer) doResume(ctx context.Context, sandboxID string) error {
 	if entry == nil {
 		return errors.New("sandbox not in registry")
 	}
+	// Pause-locked sandboxes must never be resumed (and must keep their
+	// "paused" state intact rather than taking/clearing the transition lock).
+	if entry.Meta.PauseLocked {
+		return errors.New("sandbox is pause-locked")
+	}
 
 	// AutoResume is intentionally NOT checked here: the flag governs whether
 	// CLM is allowed to drive a resume RPC on the user's behalf, not whether

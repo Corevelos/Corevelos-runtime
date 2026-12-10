@@ -136,6 +136,9 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		return
 	}
 	if req.Action == "resume" {
+		// Fast-fail on exact ID before instance DB lookup, then re-verify
+		// after prefix normalization (eliminating short-prefix bypass) and
+		// again inside the sandbox lifecycle lock (eliminating TOCTOU races).
 		if blockErr := metering.CheckResumeAllowed(ctx, req.SandboxID); blockErr != nil {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_Conflict)
 			rsp.Ret.RetMsg = blockErr.Error()
@@ -145,6 +148,13 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 	if ret := normalizeSandboxIDInReq(ctx, &req.SandboxID); ret != nil {
 		rsp.Ret = ret
 		return
+	}
+	if req.Action == "resume" {
+		if blockErr := metering.CheckResumeAllowed(ctx, req.SandboxID); blockErr != nil {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_Conflict)
+			rsp.Ret.RetMsg = blockErr.Error()
+			return
+		}
 	}
 
 	// Covers API pause/resume and CLM auto-pause/auto-resume (both hit Update).
@@ -161,6 +171,15 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		// Client/HTTP cancel must not abort bookkeeping or release the lock
 		// while SAVE/Create/Destroy is still in flight on Cubelet.
 		ctx = context.WithoutCancel(ctx)
+		if req.Action == "resume" {
+			// Re-verify under the sandbox lifecycle lock so a concurrent
+			// PauseLockSandbox or StopTenant cannot race past the pre-lock check.
+			if blockErr := metering.CheckResumeAllowed(ctx, req.SandboxID); blockErr != nil {
+				rsp.Ret.RetCode = int(errorcode.ErrorCode_Conflict)
+				rsp.Ret.RetMsg = blockErr.Error()
+				return nil
+			}
+		}
 		hostID, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
 		if source == hostSourceNone {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)

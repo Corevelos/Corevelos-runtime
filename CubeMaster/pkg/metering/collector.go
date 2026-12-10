@@ -141,7 +141,7 @@ func (s *Service) IngestNodeSnapshot(ctx context.Context, nodeID, nodeIP string,
 	if snap.Storage.Status != StorageStatusBlind {
 		for sid, sbStorage := range snap.Storage.Sandboxes {
 			row, err := s.store.GetSandboxState(ctx, sid)
-			if err != nil {
+			if err != nil || row.State == StateTerminated {
 				continue
 			}
 			var pi *PauseImageUsage
@@ -176,7 +176,7 @@ func (s *Service) IngestNodeSnapshot(ctx context.Context, nodeID, nodeIP string,
 				continue
 			}
 			row, err := s.store.GetSandboxState(ctx, netItem.SandboxID)
-			if err != nil {
+			if err != nil || row.State == StateTerminated {
 				continue
 			}
 			s.emitNetworkUsageEvent(ctx, *row, netItem, now)
@@ -227,13 +227,41 @@ func (s *Service) loadSandboxForTelemetry(ctx context.Context, sandboxID, observ
 func (s *Service) emitComputeUsageEvent(ctx context.Context, row SandboxStateRow, c SandboxComputeMetrics, now time.Time) {
 	s.mu.Lock()
 	prev, hadPrev := s.computePrev[row.SandboxID]
+	if !hadPrev && row.LastComputeSampledAt != nil && !row.LastComputeSampledAt.IsZero() {
+		// Hydrate from persisted durable cursor after a CubeMaster restart so we
+		// never re-bill from StartedAt.
+		prev = computeDeltaCursor{
+			HostCPUUsageNS:  row.LastHostCPUUsageNS,
+			HasHost:         row.HasHostCPUCursor,
+			GuestEpochGen:   row.LastGuestEpochGen,
+			GuestCPUUsageNS: row.LastGuestCPUUsageNS,
+			HasGuest:        row.HasGuestCPUCursor,
+			SampledAt:       row.LastComputeSampledAt.UTC(),
+		}
+		if row.LastGuestEpochStartedAt != nil {
+			prev.GuestEpochStartedAt = row.LastGuestEpochStartedAt.UTC()
+		}
+		hadPrev = true
+	}
+
+	// Baseline starts at the latest of StartedAt, ResumedAt, and any prior cursor
+	// so paused duration is NEVER billed as compute.
+	windowStart := row.StartedAt.UTC()
+	if row.ResumedAt != nil && row.ResumedAt.UTC().After(windowStart) {
+		windowStart = row.ResumedAt.UTC()
+	}
+	if hadPrev && !prev.SampledAt.IsZero() && prev.SampledAt.UTC().After(windowStart) {
+		windowStart = prev.SampledAt.UTC()
+	}
+
+	// Guard against backward clock skew / NTP step: never advance cursor backwards.
+	if now.Before(windowStart) {
+		s.mu.Unlock()
+		return
+	}
+
 	next := prev
 	next.SampledAt = now
-
-	windowStart := row.StartedAt
-	if hadPrev && !prev.SampledAt.IsZero() {
-		windowStart = prev.SampledAt
-	}
 
 	var hostDeltaNS uint64
 	var hostReset bool
@@ -280,23 +308,25 @@ func (s *Service) emitComputeUsageEvent(ctx context.Context, row SandboxStateRow
 	s.computePrev[row.SandboxID] = next
 	s.mu.Unlock()
 
+	_ = s.store.UpdateComputeCursor(ctx, row.SandboxID, next)
+
 	windowSeconds := now.Sub(windowStart).Seconds()
 	if windowSeconds < 0 {
 		windowSeconds = 0
 	}
 
 	data := map[string]any{
-		"sandbox_id":             row.SandboxID,
-		"state":                  row.State,
-		"node_id":                row.NodeID,
-		"window_start":           windowStart.UTC().Format(time.RFC3339Nano),
-		"window_end":             now.UTC().Format(time.RFC3339Nano),
-		"window_seconds":         windowSeconds,
-		"allocated_cpu_milli":    row.CPUMilli,
-		"allocated_memory_mb":    row.MemoryMB,
-		"unattributed":           row.Unattributed,
-		"host_counter_reset":     hostReset,
-		"guest_epoch_changed":    guestEpochChanged,
+		"sandbox_id":          row.SandboxID,
+		"state":               row.State,
+		"node_id":             row.NodeID,
+		"window_start":        windowStart.UTC().Format(time.RFC3339Nano),
+		"window_end":          now.UTC().Format(time.RFC3339Nano),
+		"window_seconds":      windowSeconds,
+		"allocated_cpu_milli": row.CPUMilli,
+		"allocated_memory_mb": row.MemoryMB,
+		"unattributed":        row.Unattributed,
+		"host_counter_reset":  hostReset,
+		"guest_epoch_changed": guestEpochChanged,
 	}
 	if c.HostSandbox != nil {
 		data["host_sandbox"] = map[string]any{
@@ -335,11 +365,24 @@ func (s *Service) emitComputeUsageEvent(ctx context.Context, row SandboxStateRow
 }
 
 func (s *Service) emitStorageUsageEvent(ctx context.Context, row SandboxStateRow, sbStorage *SandboxStorageUsage, pi *PauseImageUsage, now time.Time) {
+	windowStart := row.StartedAt.UTC()
+	if row.LastStorageSampledAt != nil && !row.LastStorageSampledAt.IsZero() && row.LastStorageSampledAt.UTC().After(windowStart) {
+		windowStart = row.LastStorageSampledAt.UTC()
+	}
+	if now.Before(windowStart) {
+		return
+	}
+	windowSeconds := now.Sub(windowStart).Seconds()
+	_ = s.store.UpdateStorageCursor(ctx, row.SandboxID, now)
+
 	view := composeSandboxStorageView(row, sbStorage, pi)
 	data := map[string]any{
 		"sandbox_id":                  row.SandboxID,
 		"state":                       row.State,
 		"basis":                       view.Basis,
+		"window_start":                windowStart.UTC().Format(time.RFC3339Nano),
+		"window_end":                  now.UTC().Format(time.RFC3339Nano),
+		"window_seconds":              windowSeconds,
 		"allocated_bytes":             view.AllocatedBytes,
 		"measured_rootfs_bytes":       view.MeasuredRootfsBytes,
 		"measured_exclusive_bytes":    view.MeasuredExclusiveBytes,
@@ -351,7 +394,7 @@ func (s *Service) emitStorageUsageEvent(ctx context.Context, row SandboxStateRow
 		"unattributed":                row.Unattributed,
 	}
 	_, _, _ = s.store.AppendEvent(ctx, CloudEvent{
-		ID:            BuildUsageEventID("storage", row.SandboxID, now, now),
+		ID:            BuildUsageEventID("storage", row.SandboxID, windowStart, now),
 		Source:        s.opts.Source,
 		Type:          TypeUsageStorage,
 		Subject:       row.Subject,
@@ -366,10 +409,28 @@ func (s *Service) emitStorageUsageEvent(ctx context.Context, row SandboxStateRow
 func (s *Service) emitNetworkUsageEvent(ctx context.Context, row SandboxStateRow, netUsage SandboxNetworkUsage, now time.Time) {
 	s.mu.Lock()
 	prev, hadPrev := s.networkPrev[row.SandboxID]
-	windowStart := row.StartedAt
-	if hadPrev && !prev.SampledAt.IsZero() {
-		windowStart = prev.SampledAt
+	if !hadPrev && row.HasNetworkCursor {
+		prev = networkDeltaCursor{
+			IngressBytes: row.LastNetworkIngressBytes,
+			EgressBytes:  row.LastNetworkEgressBytes,
+		}
+		if row.LastNetworkSampledAt != nil {
+			prev.SampledAt = row.LastNetworkSampledAt.UTC()
+		}
+		hadPrev = true
 	}
+	windowStart := row.StartedAt.UTC()
+	if row.ResumedAt != nil && row.ResumedAt.UTC().After(windowStart) {
+		windowStart = row.ResumedAt.UTC()
+	}
+	if hadPrev && !prev.SampledAt.IsZero() && prev.SampledAt.UTC().After(windowStart) {
+		windowStart = prev.SampledAt.UTC()
+	}
+	if now.Before(windowStart) {
+		s.mu.Unlock()
+		return
+	}
+
 	var ingressDelta, egressDelta uint64
 	if hadPrev {
 		if netUsage.IngressBytes >= prev.IngressBytes {
@@ -386,12 +447,15 @@ func (s *Service) emitNetworkUsageEvent(ctx context.Context, row SandboxStateRow
 		ingressDelta = netUsage.IngressBytes
 		egressDelta = netUsage.EgressBytes
 	}
-	s.networkPrev[row.SandboxID] = networkDeltaCursor{
+	next := networkDeltaCursor{
 		IngressBytes: netUsage.IngressBytes,
 		EgressBytes:  netUsage.EgressBytes,
 		SampledAt:    now,
 	}
+	s.networkPrev[row.SandboxID] = next
 	s.mu.Unlock()
+
+	_ = s.store.UpdateNetworkCursor(ctx, row.SandboxID, next)
 
 	data := map[string]any{
 		"sandbox_id":          row.SandboxID,

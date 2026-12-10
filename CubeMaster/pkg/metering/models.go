@@ -77,11 +77,23 @@ type SandboxStateRow struct {
 	TerminationReason      string     `gorm:"column:termination_reason;size:128;not null;default:''" json:"termination_reason,omitempty"`
 	HardMaxLifetimeSeconds int        `gorm:"column:hard_max_lifetime_seconds;not null;default:0" json:"hard_max_lifetime_seconds,omitempty"`
 	HardDeadlineAt         *time.Time `gorm:"column:hard_deadline_at" json:"hard_deadline_at,omitempty"`
-	PauseLocked            bool       `gorm:"column:pause_locked;not null;default:false" json:"pause_locked"`
-	PauseLockReason        string     `gorm:"column:pause_lock_reason;size:255;not null;default:''" json:"pause_lock_reason,omitempty"`
-	PauseLockedAt          *time.Time `gorm:"column:pause_locked_at" json:"pause_locked_at,omitempty"`
-	MetadataJSON           string     `gorm:"column:metadata_json;type:text;not null" json:"-"`
-	UpdatedAt              time.Time  `gorm:"column:updated_at;not null" json:"updated_at"`
+	PauseLocked               bool       `gorm:"column:pause_locked;not null;default:false" json:"pause_locked"`
+	PauseLockReason           string     `gorm:"column:pause_lock_reason;size:255;not null;default:''" json:"pause_lock_reason,omitempty"`
+	PauseLockedAt             *time.Time `gorm:"column:pause_locked_at" json:"pause_locked_at,omitempty"`
+	LastComputeSampledAt      *time.Time `gorm:"column:last_compute_sampled_at" json:"-"`
+	LastHostCPUUsageNS        uint64     `gorm:"column:last_host_cpu_usage_ns;not null;default:0" json:"-"`
+	HasHostCPUCursor          bool       `gorm:"column:has_host_cpu_cursor;not null;default:false" json:"-"`
+	LastGuestCPUUsageNS       uint64     `gorm:"column:last_guest_cpu_usage_ns;not null;default:0" json:"-"`
+	LastGuestEpochGen         uint64     `gorm:"column:last_guest_epoch_gen;not null;default:0" json:"-"`
+	LastGuestEpochStartedAt   *time.Time `gorm:"column:last_guest_epoch_started_at" json:"-"`
+	HasGuestCPUCursor         bool       `gorm:"column:has_guest_cpu_cursor;not null;default:false" json:"-"`
+	LastStorageSampledAt      *time.Time `gorm:"column:last_storage_sampled_at" json:"-"`
+	LastNetworkSampledAt      *time.Time `gorm:"column:last_network_sampled_at" json:"-"`
+	LastNetworkIngressBytes   uint64     `gorm:"column:last_network_ingress_bytes;not null;default:0" json:"-"`
+	LastNetworkEgressBytes    uint64     `gorm:"column:last_network_egress_bytes;not null;default:0" json:"-"`
+	HasNetworkCursor          bool       `gorm:"column:has_network_cursor;not null;default:false" json:"-"`
+	MetadataJSON              string     `gorm:"column:metadata_json;type:text;not null" json:"-"`
+	UpdatedAt                 time.Time  `gorm:"column:updated_at;not null" json:"updated_at"`
 }
 
 func (SandboxStateRow) TableName() string { return "t_cube_metering_sandbox_state" }

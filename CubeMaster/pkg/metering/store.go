@@ -194,6 +194,63 @@ func (s *Store) GetSandboxState(ctx context.Context, sandboxID string) (*Sandbox
 	return &row, nil
 }
 
+// UpdateComputeCursor persists only compute telemetry delta columns so restarts
+// never re-bill from StartedAt and never clobber concurrent lifecycle/lock writes.
+func (s *Store) UpdateComputeCursor(ctx context.Context, sandboxID string, cur computeDeltaCursor) error {
+	if s == nil || s.db == nil || sandboxID == "" {
+		return nil
+	}
+	updates := map[string]any{
+		"last_host_cpu_usage_ns":  cur.HostCPUUsageNS,
+		"has_host_cpu_cursor":     cur.HasHost,
+		"last_guest_cpu_usage_ns": cur.GuestCPUUsageNS,
+		"last_guest_epoch_gen":    cur.GuestEpochGen,
+		"has_guest_cpu_cursor":    cur.HasGuest,
+		"updated_at":              time.Now().UTC(),
+	}
+	if !cur.SampledAt.IsZero() {
+		ts := cur.SampledAt.UTC()
+		updates["last_compute_sampled_at"] = &ts
+	}
+	if !cur.GuestEpochStartedAt.IsZero() {
+		ts := cur.GuestEpochStartedAt.UTC()
+		updates["last_guest_epoch_started_at"] = &ts
+	} else {
+		updates["last_guest_epoch_started_at"] = nil
+	}
+	return s.db.WithContext(ctx).Model(&SandboxStateRow{}).Where("sandbox_id = ?", sandboxID).Updates(updates).Error
+}
+
+// UpdateStorageCursor persists the last physical storage sampling timestamp.
+func (s *Store) UpdateStorageCursor(ctx context.Context, sandboxID string, sampledAt time.Time) error {
+	if s == nil || s.db == nil || sandboxID == "" || sampledAt.IsZero() {
+		return nil
+	}
+	ts := sampledAt.UTC()
+	return s.db.WithContext(ctx).Model(&SandboxStateRow{}).Where("sandbox_id = ?", sandboxID).Updates(map[string]any{
+		"last_storage_sampled_at": &ts,
+		"updated_at":              time.Now().UTC(),
+	}).Error
+}
+
+// UpdateNetworkCursor persists only network counter delta columns.
+func (s *Store) UpdateNetworkCursor(ctx context.Context, sandboxID string, cur networkDeltaCursor) error {
+	if s == nil || s.db == nil || sandboxID == "" {
+		return nil
+	}
+	updates := map[string]any{
+		"last_network_ingress_bytes": cur.IngressBytes,
+		"last_network_egress_bytes":  cur.EgressBytes,
+		"has_network_cursor":         true,
+		"updated_at":                 time.Now().UTC(),
+	}
+	if !cur.SampledAt.IsZero() {
+		ts := cur.SampledAt.UTC()
+		updates["last_network_sampled_at"] = &ts
+	}
+	return s.db.WithContext(ctx).Model(&SandboxStateRow{}).Where("sandbox_id = ?", sandboxID).Updates(updates).Error
+}
+
 // ListFleet enumerates sandboxes with cursor pagination and exact fleet counts
 // so control planes never lose visibility on large fleets.
 func (s *Store) ListFleet(ctx context.Context, q FleetQuery) ([]SandboxStateRow, FleetSummary, bool, error) {

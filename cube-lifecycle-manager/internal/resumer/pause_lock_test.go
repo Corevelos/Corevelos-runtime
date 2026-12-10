@@ -47,4 +47,14 @@ func TestResume_RejectsPauseLockedEvenWhenAutoResumeEnabled(t *testing.T) {
 	if atomic.LoadInt32(&cm.calls) != 0 {
 		t.Fatalf("CubeMaster.Resume must never be called for pause-locked sandbox, got %d calls", cm.calls)
 	}
+	if got := store.states["sbx-locked"]; got != lifecycle.StatePaused {
+		t.Fatalf("pause-locked sandbox must keep paused state in Redis, got %q", got)
+	}
+
+	// Even if Redis state drifted to running, a pause-locked sandbox must still be rejected.
+	store.states["sbx-locked"] = lifecycle.StateRunning
+	err = r.Resume(context.Background(), "sbx-locked")
+	if err == nil || !strings.Contains(err.Error(), "pause-locked") {
+		t.Fatalf("expected pause-locked error even when Redis state is running, got %v", err)
+	}
 }

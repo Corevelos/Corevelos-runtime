@@ -257,26 +257,84 @@ func (s *Service) RecordCreate(ctx context.Context, rec CreateRecord) error {
 		HardDeadlineAt:         hardDeadline,
 		MetadataJSON:           string(metaBytes),
 	}
-	if _, err := s.store.GetSandboxState(ctx, rec.SandboxID); errors.Is(err, ErrNotFound) {
+	if existing, err := s.store.GetSandboxState(ctx, rec.SandboxID); errors.Is(err, ErrNotFound) {
 		if err := s.store.UpsertSandboxState(ctx, row); err != nil {
 			return err
 		}
 	} else if err != nil {
 		return err
+	} else {
+		// Merge authoritative create spec into a telemetry-discovered or evacuated row
+		// so CPU/RAM/disk/tenant/hard-deadline are never permanently zeroed out.
+		if !attr.Unattributed {
+			if existing.Unattributed || existing.Subject == "" {
+				existing.Subject = attr.Subject
+			}
+			if existing.Unattributed || existing.TenantID == "" {
+				existing.TenantID = attr.TenantID
+			}
+			if attr.ProjectID != "" {
+				existing.ProjectID = attr.ProjectID
+			}
+			existing.Unattributed = false
+		}
+		if rec.TemplateID != "" {
+			existing.TemplateID = rec.TemplateID
+		}
+		if rec.InstanceType != "" {
+			existing.InstanceType = rec.InstanceType
+		}
+		if rec.NodeID != "" {
+			existing.NodeID = rec.NodeID
+		}
+		if rec.NodeIP != "" {
+			existing.NodeIP = rec.NodeIP
+		}
+		if rec.CPUMilli > 0 {
+			existing.CPUMilli = rec.CPUMilli
+		}
+		if rec.MemoryMB > 0 {
+			existing.MemoryMB = rec.MemoryMB
+		}
+		if rec.DiskSizeMB > 0 {
+			existing.DiskSizeMB = rec.DiskSizeMB
+		}
+		if hardTTL > 0 && (existing.HardMaxLifetimeSeconds <= 0 || hardTTL < existing.HardMaxLifetimeSeconds) {
+			existing.HardMaxLifetimeSeconds = hardTTL
+			dl := existing.CreatedAt.UTC().Add(time.Duration(hardTTL) * time.Second)
+			existing.HardDeadlineAt = &dl
+		}
+		if len(rec.Metadata) > 0 {
+			merged := map[string]string{}
+			if existing.MetadataJSON != "" {
+				_ = json.Unmarshal([]byte(existing.MetadataJSON), &merged)
+			}
+			for k, v := range rec.Metadata {
+				merged[k] = v
+			}
+			if b, mErr := json.Marshal(merged); mErr == nil && len(b) > 0 {
+				existing.MetadataJSON = string(b)
+			}
+		}
+		if err := s.store.UpsertSandboxState(ctx, existing); err != nil {
+			return err
+		}
+		row = existing
 	}
 
 	data := map[string]any{
-		"sandbox_id":         rec.SandboxID,
-		"template_id":        rec.TemplateID,
-		"instance_type":      rec.InstanceType,
-		"node_id":            rec.NodeID,
-		"node_ip":            rec.NodeIP,
-		"state":              StateRunning,
-		"allocated_cpu_milli": rec.CPUMilli,
-		"allocated_memory_mb": rec.MemoryMB,
-		"declared_disk_mb":   rec.DiskSizeMB,
-		"unattributed":       attr.Unattributed,
-		"started_at":         now.Format(time.RFC3339Nano),
+		"sandbox_id":            rec.SandboxID,
+		"template_id":           rec.TemplateID,
+		"instance_type":         rec.InstanceType,
+		"node_id":               rec.NodeID,
+		"node_ip":               rec.NodeIP,
+		"state":                 StateRunning,
+		"allocated_cpu_milli":   rec.CPUMilli,
+		"allocated_memory_mb":   rec.MemoryMB,
+		"declared_disk_mb":      rec.DiskSizeMB,
+		"declared_disk_size_mb": rec.DiskSizeMB,
+		"unattributed":          attr.Unattributed,
+		"started_at":            now.Format(time.RFC3339Nano),
 	}
 	if hardDeadline != nil {
 		data["hard_max_lifetime_seconds"] = hardTTL
@@ -300,6 +358,67 @@ func (s *Service) RecordCreate(ctx context.Context, rec CreateRecord) error {
 	return err
 }
 
+// flushComputeWindow emits a final partial compute usage CloudEvent covering
+// [lastSampledAt, now] when a running sandbox pauses or terminates, so short-lived
+// sandboxes (< CollectionInterval) and transition tails are accurately metered.
+func (s *Service) flushComputeWindow(ctx context.Context, row *SandboxStateRow, now time.Time, flushReason string) {
+	if s == nil || s.store == nil || row == nil {
+		return
+	}
+	s.mu.Lock()
+	prev, hadPrev := s.computePrev[row.SandboxID]
+	s.mu.Unlock()
+
+	windowStart := row.StartedAt.UTC()
+	if row.ResumedAt != nil && row.ResumedAt.UTC().After(windowStart) {
+		windowStart = row.ResumedAt.UTC()
+	}
+	if row.LastComputeSampledAt != nil && row.LastComputeSampledAt.UTC().After(windowStart) {
+		windowStart = row.LastComputeSampledAt.UTC()
+	}
+	if hadPrev && !prev.SampledAt.IsZero() && prev.SampledAt.UTC().After(windowStart) {
+		windowStart = prev.SampledAt.UTC()
+	}
+	if !now.After(windowStart) {
+		return
+	}
+	if row.CPUMilli <= 0 && row.MemoryMB <= 0 {
+		ts := now.UTC()
+		row.LastComputeSampledAt = &ts
+		return
+	}
+	windowSeconds := now.Sub(windowStart).Seconds()
+	if windowSeconds <= 0 {
+		return
+	}
+	ts := now.UTC()
+	row.LastComputeSampledAt = &ts
+
+	data := map[string]any{
+		"sandbox_id":          row.SandboxID,
+		"state":               row.State,
+		"node_id":             row.NodeID,
+		"window_start":        windowStart.UTC().Format(time.RFC3339Nano),
+		"window_end":          now.UTC().Format(time.RFC3339Nano),
+		"window_seconds":      windowSeconds,
+		"allocated_cpu_milli": row.CPUMilli,
+		"allocated_memory_mb": row.MemoryMB,
+		"unattributed":        row.Unattributed,
+		"flush_reason":        flushReason,
+	}
+	_, _, _ = s.store.AppendEvent(ctx, CloudEvent{
+		ID:            BuildUsageEventID("compute", row.SandboxID, windowStart, now),
+		Source:        s.opts.Source,
+		Type:          TypeUsageCompute,
+		Subject:       row.Subject,
+		Time:          now,
+		CubeSandboxID: row.SandboxID,
+		CubeTenantID:  row.TenantID,
+		CubeProjectID: row.ProjectID,
+		Data:          data,
+	}, "sandbox", row.SandboxID)
+}
+
 func (s *Service) RecordPause(ctx context.Context, sandboxID, source string, occurredAt time.Time) error {
 	if s == nil || s.store == nil || sandboxID == "" {
 		return nil
@@ -310,22 +429,35 @@ func (s *Service) RecordPause(ctx context.Context, sandboxID, source string, occ
 		return err
 	}
 	prevState := row.State
+	if prevState == StateRunning || prevState == StatePausing {
+		s.flushComputeWindow(ctx, row, now, "pause")
+	}
+	// Clear in-memory compute cursor on pause so resuming NEVER computes a window
+	// spanning the paused interval.
+	s.mu.Lock()
+	delete(s.computePrev, sandboxID)
+	s.mu.Unlock()
+
 	row.State = StatePaused
 	row.PausedAt = &now
 	row.LastTransitionAt = now
+	ts := now.UTC()
+	row.LastComputeSampledAt = &ts
 	if err := s.store.UpsertSandboxState(ctx, row); err != nil {
 		return err
 	}
 
 	data := map[string]any{
-		"sandbox_id":          sandboxID,
-		"previous_state":      prevState,
-		"state":               StatePaused,
-		"source":              source,
-		"allocated_cpu_milli": row.CPUMilli,
-		"allocated_memory_mb": row.MemoryMB,
-		"paused_at":           now.Format(time.RFC3339Nano),
-		"pause_locked":        row.PauseLocked,
+		"sandbox_id":            sandboxID,
+		"previous_state":        prevState,
+		"state":                 StatePaused,
+		"source":                source,
+		"allocated_cpu_milli":   row.CPUMilli,
+		"allocated_memory_mb":   row.MemoryMB,
+		"declared_disk_mb":      row.DiskSizeMB,
+		"declared_disk_size_mb": row.DiskSizeMB,
+		"paused_at":             now.Format(time.RFC3339Nano),
+		"pause_locked":          row.PauseLocked,
 	}
 	_, _, err = s.store.AppendEvent(ctx, CloudEvent{
 		ID:            BuildLifecycleEventID(sandboxID, "paused", now),
@@ -354,18 +486,30 @@ func (s *Service) RecordResume(ctx context.Context, sandboxID, source string, oc
 	row.State = StateRunning
 	row.ResumedAt = &now
 	row.LastTransitionAt = now
+	ts := now.UTC()
+	row.LastComputeSampledAt = &ts
+	row.HasHostCPUCursor = false
+	row.HasGuestCPUCursor = false
 	if err := s.store.UpsertSandboxState(ctx, row); err != nil {
 		return err
 	}
 
+	// Anchor compute delta cursor at the resume instant so the first post-resume
+	// tick bills ONLY [resumedAt, tickAt], never the paused interval.
+	s.mu.Lock()
+	s.computePrev[sandboxID] = computeDeltaCursor{SampledAt: ts}
+	s.mu.Unlock()
+
 	data := map[string]any{
-		"sandbox_id":          sandboxID,
-		"previous_state":      prevState,
-		"state":               StateRunning,
-		"source":              source,
-		"allocated_cpu_milli": row.CPUMilli,
-		"allocated_memory_mb": row.MemoryMB,
-		"resumed_at":          now.Format(time.RFC3339Nano),
+		"sandbox_id":            sandboxID,
+		"previous_state":        prevState,
+		"state":                 StateRunning,
+		"source":                source,
+		"allocated_cpu_milli":   row.CPUMilli,
+		"allocated_memory_mb":   row.MemoryMB,
+		"declared_disk_mb":      row.DiskSizeMB,
+		"declared_disk_size_mb": row.DiskSizeMB,
+		"resumed_at":            now.Format(time.RFC3339Nano),
 	}
 	_, _, err = s.store.AppendEvent(ctx, CloudEvent{
 		ID:            BuildLifecycleEventID(sandboxID, "resumed", now),
@@ -390,7 +534,20 @@ func (s *Service) RecordTerminate(ctx context.Context, sandboxID, reason string,
 	if err != nil {
 		return err
 	}
+	// Idempotency guard: if already terminated (e.g. destroy hook already ran
+	// before StopTenant/EnforceHardDeadlinesOnce), avoid emitting duplicate
+	// terminated CloudEvents or overwriting TerminatedAt.
+	if row.State == StateTerminated {
+		if reason != "" && row.TerminationReason == "" {
+			row.TerminationReason = reason
+			_ = s.store.UpsertSandboxState(ctx, row)
+		}
+		return nil
+	}
 	prevState := row.State
+	if prevState == StateRunning || prevState == StatePausing || prevState == StateResuming {
+		s.flushComputeWindow(ctx, row, now, "terminate")
+	}
 	row.State = StateTerminated
 	row.TerminatedAt = &now
 	row.LastTransitionAt = now
@@ -507,7 +664,7 @@ func (s *Service) CheckCreateAllowed(ctx context.Context, metadata map[string]st
 	}
 	policies, err := s.store.FindActivePoliciesFor(ctx, "", attr.TenantID, attr.ProjectID, s.now().UTC())
 	if err != nil {
-		return nil // fail-open on transient DB hiccup so healthy upstream isn't broken unless policy loaded
+		return fmt.Errorf("check create enforcement policy: %w", err)
 	}
 	for _, p := range policies {
 		if p.FreezeNewCreates {
@@ -530,8 +687,11 @@ func (s *Service) CheckResumeAllowed(ctx context.Context, sandboxID string) erro
 		return nil
 	}
 	row, err := s.store.GetSandboxState(ctx, sandboxID)
-	if err != nil {
+	if errors.Is(err, ErrNotFound) {
 		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check resume enforcement state: %w", err)
 	}
 	now := s.now().UTC()
 	if row.PauseLocked {
@@ -552,7 +712,7 @@ func (s *Service) CheckResumeAllowed(ctx context.Context, sandboxID string) erro
 	}
 	policies, err := s.store.FindActivePoliciesFor(ctx, sandboxID, row.TenantID, row.ProjectID, now)
 	if err != nil {
-		return nil
+		return fmt.Errorf("check resume enforcement policies: %w", err)
 	}
 	for _, p := range policies {
 		if p.FreezeResumes {
@@ -561,6 +721,17 @@ func (s *Service) CheckResumeAllowed(ctx context.Context, sandboxID string) erro
 				Reason:  defaultReason(p.Reason, "sandbox resume is frozen by enforcement policy"),
 				Scope:   p.ScopeType,
 				ScopeID: p.ScopeID,
+			}
+		}
+		if p.HardMaxLifetimeSeconds > 0 {
+			policyDeadline := row.CreatedAt.UTC().Add(time.Duration(p.HardMaxLifetimeSeconds) * time.Second)
+			if !now.Before(policyDeadline) {
+				return &EnforcementBlockedError{
+					Code:    "hard_max_lifetime_exceeded",
+					Reason:  defaultReason(p.Reason, "sandbox exceeded policy hard max lifetime deadline"),
+					Scope:   p.ScopeType,
+					ScopeID: p.ScopeID,
+				}
 			}
 		}
 	}
@@ -658,14 +829,19 @@ func (s *Service) PauseLockSandbox(ctx context.Context, sandboxID, reason string
 		_ = s.opts.MetaSync.SetPauseLocked(ctx, sandboxID, true)
 	}
 
-	if row.State == StateRunning && s.opts.Operator != nil {
+	if (row.State == StateRunning || row.State == StateResuming || row.State == StatePausing) && s.opts.Operator != nil {
 		if err := s.opts.Operator.PauseSandbox(ctx, sandboxID, row.InstanceType); err != nil {
 			return row, fmt.Errorf("pause sandbox %s during pause-lock: %w", sandboxID, err)
 		}
-		row.State = StatePaused
-		row.PausedAt = &now
-		row.LastTransitionAt = now
-		_ = s.store.UpsertSandboxState(ctx, row)
+		// Reload if after-update hook already updated state; otherwise mark paused.
+		if refreshed, rErr := s.store.GetSandboxState(ctx, sandboxID); rErr == nil && refreshed.State == StatePaused {
+			row = refreshed
+		} else {
+			row.State = StatePaused
+			row.PausedAt = &now
+			row.LastTransitionAt = now
+			_ = s.store.UpsertSandboxState(ctx, row)
+		}
 	}
 
 	_, _, _ = s.store.AppendEvent(ctx, CloudEvent{
@@ -748,19 +924,26 @@ func (s *Service) StopTenant(ctx context.Context, tenantID string, req TenantSto
 	now := s.now().UTC()
 	reason := defaultReason(req.Reason, "tenant_enforcement_stop")
 
-	// Apply freeze policy FIRST so concurrent creates/resumes are blocked immediately.
+	// Apply freeze policy FIRST so concurrent creates/resumes are blocked immediately,
+	// preserving any existing hard_max_lifetime_seconds / expires_at policy fields.
 	if req.FreezeNewCreates || req.FreezeResumes {
 		scopeType, scopeID := ScopeTenant, tenantID
 		if req.ProjectID != "" {
 			scopeType, scopeID = ScopeProject, req.ProjectID
 		}
-		if err := s.store.UpsertPolicy(ctx, &EnforcementPolicyRow{
+		nextPolicy := &EnforcementPolicyRow{
 			ScopeType:        scopeType,
 			ScopeID:          scopeID,
 			FreezeNewCreates: req.FreezeNewCreates,
 			FreezeResumes:    req.FreezeResumes,
 			Reason:           reason,
-		}); err != nil {
+		}
+		if existingPolicy, gErr := s.store.GetPolicy(ctx, scopeType, scopeID); gErr == nil && existingPolicy != nil {
+			nextPolicy.HardMaxLifetimeSeconds = existingPolicy.HardMaxLifetimeSeconds
+			nextPolicy.ExpiresAt = existingPolicy.ExpiresAt
+			nextPolicy.CreatedAt = existingPolicy.CreatedAt
+		}
+		if err := s.store.UpsertPolicy(ctx, nextPolicy); err != nil {
 			return TenantStopResponse{}, err
 		}
 	}

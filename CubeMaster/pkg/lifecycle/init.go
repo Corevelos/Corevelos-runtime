@@ -190,8 +190,9 @@ func onAfterCreate(ctx context.Context, sandboxID, hostID, hostIP string, req *s
 	}
 	createdAt := now
 	endAt := projectedEndAt(createdAt, timeoutSeconds)
+	pauseLocked := false
 	if sandbox.IsEvacuationReplay(ctx) {
-		// Evacuation keeps the timeout; only the host changes.
+		// Evacuation keeps the timeout and pause-lock enforcement state; only the host changes.
 		if existing, err := store.LoadMeta(ctx, sandboxID); err == nil && existing != nil {
 			if existing.TimeoutSeconds != nil {
 				timeoutSeconds = *existing.TimeoutSeconds
@@ -202,6 +203,7 @@ func onAfterCreate(ctx context.Context, sandboxID, hostID, hostIP string, req *s
 			if existing.EndAt > 0 {
 				endAt = existing.EndAt
 			}
+			pauseLocked = existing.PauseLocked
 		}
 	}
 	ts := timeoutSeconds
@@ -213,6 +215,7 @@ func onAfterCreate(ctx context.Context, sandboxID, hostID, hostIP string, req *s
 		TimeoutSeconds: &ts,
 		AutoPause:      req.AutoPause,
 		AutoResume:     req.AutoResume,
+		PauseLocked:    pauseLocked,
 		CreatedAt:      createdAt,
 		EndAt:          endAt,
 	}
