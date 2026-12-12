@@ -78,8 +78,37 @@ type Attribution struct {
 	Unattributed bool
 }
 
+// IsInternalTemplateBuildSandbox reports whether a sandbox ID or metadata marks
+// an ephemeral CubeTemplateCenter build VM (e.g. "tpl-<id>_0") that bypasses
+// customer lifecycle hooks and must never appear as an active customer sandbox.
+func IsInternalTemplateBuildSandbox(sandboxID string, metadata map[string]string) bool {
+	if strings.HasPrefix(sandboxID, "tpl-") {
+		if idx := strings.LastIndex(sandboxID, "_"); idx > len("tpl-") && idx < len(sandboxID)-1 {
+			allDigits := true
+			for _, r := range sandboxID[idx+1:] {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
+		}
+	}
+	if metadata != nil {
+		if strings.EqualFold(strings.TrimSpace(metadata["cube.template.build"]), "true") ||
+			strings.EqualFold(strings.TrimSpace(metadata["corevelos.internal"]), "true") {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractAttribution deterministically resolves tenant/project identity from
-// sandbox user metadata. Missing identity is explicitly quarantined as
+// sandbox user metadata. Operator-owned system/canary probes are attributed to
+// `system:<kind>` (Unattributed=false) so health probes never flood unattributed
+// anomaly queues, while genuinely missing tenant identity is quarantined as
 // Unattributed=true (subject="unattributed") so usage is never silently dropped.
 func ExtractAttribution(metadata map[string]string) Attribution {
 	get := func(keys ...string) string {
@@ -100,6 +129,23 @@ func ExtractAttribution(metadata map[string]string) Attribution {
 		subject = tenant
 	}
 	if subject == "" {
+		if sysKind := get("corevelos.system"); sysKind != "" {
+			sysSubject := "system:" + strings.ToLower(sysKind)
+			return Attribution{
+				Subject:      sysSubject,
+				TenantID:     sysSubject,
+				ProjectID:    project,
+				Unattributed: false,
+			}
+		}
+		if strings.EqualFold(get("corevelos.canary"), "true") {
+			return Attribution{
+				Subject:      "system:canary",
+				TenantID:     "system:canary",
+				ProjectID:    project,
+				Unattributed: false,
+			}
+		}
 		return Attribution{
 			Subject:      UnattributedSubject,
 			TenantID:     "",

@@ -229,3 +229,42 @@ func TestDeriveCubeBoxState_PausedPausingExitedAndNilContainers(t *testing.T) {
 		t.Fatalf("status-only paused cubebox state = %q, want paused", got)
 	}
 }
+
+func TestCollectComputeSkipsInternalTemplateBuildVMs(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	collector := NewNodeMeteringCollector(CollectorOptions{
+		NodeID: "node-1",
+		Now:    func() time.Time { return now },
+		Inventory: fakeInventory{
+			boxes: []*cubeboxstore.CubeBox{
+				{
+					Metadata: cubeboxstore.Metadata{
+						ID:        "tpl-46e4849a-0759-4bc4-b42f-d919c871e305_0",
+						SandboxID: "tpl-46e4849a-0759-4bc4-b42f-d919c871e305_0",
+					},
+					Status: cubeboxstore.StoreStatus(cubeboxstore.Status{StartedAt: now.UnixNano()}),
+				},
+				{
+					Metadata: cubeboxstore.Metadata{
+						ID:        "sbx-internal-labeled",
+						SandboxID: "sbx-internal-labeled",
+						Labels:    map[string]string{"cube.template.build": "true"},
+					},
+					Status: cubeboxstore.StoreStatus(cubeboxstore.Status{StartedAt: now.UnixNano()}),
+				},
+				{
+					Metadata: cubeboxstore.Metadata{
+						ID:        "sbx-customer-1",
+						SandboxID: "sbx-customer-1",
+					},
+					Status: cubeboxstore.StoreStatus(cubeboxstore.Status{StartedAt: now.UnixNano()}),
+				},
+			},
+		},
+	})
+
+	snap := collector.Collect(context.Background())
+	if len(snap.Compute) != 1 || snap.Compute[0].SandboxID != "sbx-customer-1" {
+		t.Fatalf("expected only customer sandbox in compute snapshot, got %+v", snap.Compute)
+	}
+}

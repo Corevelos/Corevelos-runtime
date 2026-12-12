@@ -15,6 +15,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/tomlext"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/resourcemetrics"
@@ -70,8 +71,15 @@ func (s *Service) RegisterHTTP(handlers map[string]http.Handler) error {
 
 func init() {
 	registry.Register(&plugin.Registration{
-		Type:   constants.InternalPlugin,
-		ID:     PluginID,
+		// Register under CubeboxServicePlugin with explicit Requires so containerd
+		// initializes CubeStorePlugin (cubebox) and every InternalPlugin (network,
+		// resource-metrics, cgroup, storage) BEFORE metering looks them up.
+		Type: constants.CubeboxServicePlugin,
+		ID:   PluginID,
+		Requires: []plugin.Type{
+			constants.CubeStorePlugin,
+			constants.InternalPlugin,
+		},
 		Config: defaultConfig(),
 		InitFn: func(ic *plugin.InitContext) (interface{}, error) {
 			cfg := ic.Config.(*Config)
@@ -84,6 +92,8 @@ func init() {
 				if api, ok := storePlugin.(cubes.CubeboxAPI); ok {
 					inv = api
 				}
+			} else {
+				log.G(ic.Context).Warnf("metering plugin: cubebox store unavailable: %v", err)
 			}
 
 			var rc ResourceCacheReader
@@ -91,6 +101,8 @@ func init() {
 				if svc, ok := rmPlugin.(*resourcemetrics.Service); ok && svc != nil && svc.SandboxResourceCache != nil {
 					rc = svc.SandboxResourceCache
 				}
+			} else {
+				log.G(ic.Context).Warnf("metering plugin: resource-metrics plugin unavailable: %v", err)
 			}
 
 			var netIdx NetworkIPIndexReader
@@ -112,6 +124,8 @@ func init() {
 						return samples, nil
 					}
 				}
+			} else {
+				log.G(ic.Context).Warnf("metering plugin: network plugin unavailable: %v", err)
 			}
 
 			nodeID, _ := utils.GetInstanceID()

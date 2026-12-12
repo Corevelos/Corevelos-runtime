@@ -65,10 +65,18 @@ func (f *HTTPNodeFetcher) FetchNode(ctx context.Context, target NodeTarget) (Nod
 	return snap, nil
 }
 
+// absentReconcileGracePeriod avoids terminating freshly created sandboxes
+// before their CubeBox entry appears on a compute node.
+const (
+	absentReconcileGracePeriod = 60 * time.Second
+	absentSweepsBeforeReap     = 2
+)
+
 // CollectAllNodesOnce polls every registered compute node, updates in-memory
 // telemetry caches, computes epoch-aware compute & network deltas, reconciles
-// state-aware storage (never double-counting stale pause images), and emits
-// idempotent CloudEvents usage records.
+// state-aware storage (never double-counting stale pause images), emits
+// idempotent CloudEvents usage records, and reconciles zombie/drifted sandboxes
+// whenever every compute node reported cleanly.
 func (s *Service) CollectAllNodesOnce(ctx context.Context) error {
 	if s == nil || s.store == nil || s.opts.Operator == nil || s.opts.NodeFetcher == nil {
 		return nil
@@ -77,22 +85,113 @@ func (s *Service) CollectAllNodesOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	observedAnywhere := make(map[string]struct{})
+	allNodesHealthy := len(nodes) > 0
+	polledCount := 0
 	for _, target := range nodes {
 		if target.NodeIP == "" {
 			continue
 		}
+		polledCount++
 		snap, fetchErr := s.opts.NodeFetcher.FetchNode(ctx, target)
 		if fetchErr != nil {
+			allNodesHealthy = false
 			s.mu.Lock()
 			s.blindNodes[target.NodeID] = fetchErr.Error()
 			s.mu.Unlock()
 			continue
 		}
+		for _, c := range snap.Compute {
+			if c.SandboxID != "" && c.State != "terminated" {
+				observedAnywhere[c.SandboxID] = struct{}{}
+			}
+		}
+		for sid := range snap.Storage.PauseImages {
+			if sid != "" {
+				observedAnywhere[sid] = struct{}{}
+			}
+		}
 		if err := s.IngestNodeSnapshot(ctx, target.NodeID, target.NodeIP, snap); err != nil {
+			allNodesHealthy = false
 			continue
 		}
 	}
+	if allNodesHealthy && polledCount > 0 {
+		s.reconcileAbsentSandboxes(ctx, observedAnywhere, s.now().UTC())
+	}
 	return nil
+}
+
+// reconcileAbsentSandboxes self-heals stale sandbox state rows when every
+// healthy compute node was polled cleanly:
+//   - Pre-existing internal template-build VMs (`tpl-*_0`) are marked terminated
+//     immediately without emitting customer billing events.
+//   - Active running/pausing/resuming sandboxes absent across ALL compute nodes
+//     for `absentSweepsBeforeReap` consecutive clean sweeps (and older than
+//     `absentReconcileGracePeriod`) are closed via RecordTerminate so zombies
+//     never linger in fleet telemetry or control-plane usage intervals.
+func (s *Service) reconcileAbsentSandboxes(ctx context.Context, observedAnywhere map[string]struct{}, now time.Time) {
+	activeRows, err := s.store.ListActiveSandboxes(ctx)
+	if err != nil {
+		return
+	}
+	activeIDs := make(map[string]struct{}, len(activeRows))
+	for _, row := range activeRows {
+		activeIDs[row.SandboxID] = struct{}{}
+
+		// Clean up any historical internal template-build zombie rows silently.
+		if IsInternalTemplateBuildSandbox(row.SandboxID, nil) {
+			termAt := now
+			row.State = StateTerminated
+			row.TerminatedAt = &termAt
+			row.LastTransitionAt = termAt
+			row.TerminationReason = "internal_template_build_cleanup"
+			row.PauseLocked = false
+			row.PauseLockReason = ""
+			_ = s.store.UpsertSandboxState(ctx, &row)
+			s.mu.Lock()
+			delete(s.absentSweepCount, row.SandboxID)
+			delete(s.computePrev, row.SandboxID)
+			delete(s.networkPrev, row.SandboxID)
+			s.mu.Unlock()
+			continue
+		}
+
+		if _, seen := observedAnywhere[row.SandboxID]; seen {
+			s.mu.Lock()
+			delete(s.absentSweepCount, row.SandboxID)
+			s.mu.Unlock()
+			continue
+		}
+
+		// Paused sandboxes may be offloaded to remote/S3 snapshot storage without a
+		// local node entry; only reap running/pausing/resuming rows that disappeared.
+		if row.State != StateRunning && row.State != StatePausing && row.State != StateResuming {
+			continue
+		}
+		if now.Sub(row.CreatedAt.UTC()) < absentReconcileGracePeriod ||
+			now.Sub(row.LastTransitionAt.UTC()) < absentReconcileGracePeriod {
+			continue
+		}
+
+		s.mu.Lock()
+		s.absentSweepCount[row.SandboxID]++
+		misses := s.absentSweepCount[row.SandboxID]
+		s.mu.Unlock()
+
+		if misses >= absentSweepsBeforeReap {
+			_ = s.RecordTerminate(ctx, row.SandboxID, "reconciled_absent", now)
+		}
+	}
+
+	// Prune counters for sandboxes no longer active.
+	s.mu.Lock()
+	for sid := range s.absentSweepCount {
+		if _, stillActive := activeIDs[sid]; !stillActive {
+			delete(s.absentSweepCount, sid)
+		}
+	}
+	s.mu.Unlock()
 }
 
 // IngestNodeSnapshot processes a single node telemetry snapshot, updating cache
@@ -127,8 +226,21 @@ func (s *Service) IngestNodeSnapshot(ctx context.Context, nodeID, nodeIP string,
 
 	// 1. Process compute & memory telemetry with epoch-aware delta tracking.
 	for _, c := range snap.Compute {
+		if IsInternalTemplateBuildSandbox(c.SandboxID, c.Labels) {
+			continue
+		}
 		row, err := s.loadSandboxForTelemetry(ctx, c.SandboxID, c.State, c.Labels, nodeID, nodeIP, now)
 		if err != nil {
+			continue
+		}
+		// Reconcile explicit Cubelet lifecycle state transitions that bypassed
+		// CubeMaster hooks (e.g. direct Cubelet pause/reap or missed RPC callback).
+		if c.State == "terminated" && row.State != StateTerminated {
+			_ = s.RecordTerminate(ctx, row.SandboxID, "reconciled_node_state", now)
+			continue
+		}
+		if c.State == "paused" && (row.State == StateRunning || row.State == StatePausing) {
+			_ = s.RecordPause(ctx, row.SandboxID, "reconciled_node_state", now)
 			continue
 		}
 		if row.State == StatePaused || row.State == StateTerminated || c.State == "paused" || c.State == "terminated" {

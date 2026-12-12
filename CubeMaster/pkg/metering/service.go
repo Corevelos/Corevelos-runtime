@@ -92,12 +92,13 @@ type Service struct {
 	store *Store
 	now   func() time.Time
 
-	mu           sync.RWMutex
-	nodeSnaps    map[string]cachedNodeSnapshot // nodeID -> latest snapshot
-	blindNodes   map[string]string             // nodeID -> error
-	computePrev  map[string]computeDeltaCursor // sandboxID -> last cumulative counters
-	networkPrev  map[string]networkDeltaCursor // sandboxID -> last cumulative net bytes
-	webhookPush  *WebhookPusher
+	mu               sync.RWMutex
+	nodeSnaps        map[string]cachedNodeSnapshot // nodeID -> latest snapshot
+	blindNodes       map[string]string             // nodeID -> error
+	computePrev      map[string]computeDeltaCursor // sandboxID -> last cumulative counters
+	networkPrev      map[string]networkDeltaCursor // sandboxID -> last cumulative net bytes
+	absentSweepCount map[string]int                // sandboxID -> consecutive clean full-cluster sweeps absent
+	webhookPush      *WebhookPusher
 }
 
 type cachedNodeSnapshot struct {
@@ -149,13 +150,14 @@ func NewService(opts ServiceOptions) *Service {
 		opts.NodeFetcher = NewHTTPNodeFetcher(opts.NodeFetchTimeout, opts.NodeMeteringToken)
 	}
 	svc := &Service{
-		opts:        opts,
-		store:       opts.Store,
-		now:         opts.Now,
-		nodeSnaps:   make(map[string]cachedNodeSnapshot),
-		blindNodes:  make(map[string]string),
-		computePrev: make(map[string]computeDeltaCursor),
-		networkPrev: make(map[string]networkDeltaCursor),
+		opts:             opts,
+		store:            opts.Store,
+		now:              opts.Now,
+		nodeSnaps:        make(map[string]cachedNodeSnapshot),
+		blindNodes:       make(map[string]string),
+		computePrev:      make(map[string]computeDeltaCursor),
+		networkPrev:      make(map[string]networkDeltaCursor),
+		absentSweepCount: make(map[string]int),
 	}
 	svc.webhookPush = NewWebhookPusher(opts.Store, nil, opts.Now)
 	return svc
@@ -202,6 +204,9 @@ func (s *Service) runLoop(ctx context.Context, interval time.Duration, fn func(c
 
 func (s *Service) RecordCreate(ctx context.Context, rec CreateRecord) error {
 	if s == nil || s.store == nil || strings.TrimSpace(rec.SandboxID) == "" {
+		return nil
+	}
+	if IsInternalTemplateBuildSandbox(rec.SandboxID, rec.Metadata) {
 		return nil
 	}
 	now := rec.OccurredAt
@@ -551,6 +556,8 @@ func (s *Service) RecordTerminate(ctx context.Context, sandboxID, reason string,
 	row.State = StateTerminated
 	row.TerminatedAt = &now
 	row.LastTransitionAt = now
+	row.PauseLocked = false
+	row.PauseLockReason = ""
 	if reason != "" {
 		row.TerminationReason = reason
 	}
@@ -578,6 +585,7 @@ func (s *Service) RecordTerminate(ctx context.Context, sandboxID, reason string,
 	s.mu.Lock()
 	delete(s.computePrev, sandboxID)
 	delete(s.networkPrev, sandboxID)
+	delete(s.absentSweepCount, sandboxID)
 	s.mu.Unlock()
 
 	_, _, err = s.store.AppendEvent(ctx, CloudEvent{
@@ -1197,19 +1205,50 @@ func (s *Service) QueryStorageBreakdown(ctx context.Context) (StorageBreakdownRe
 		Templates:       make(map[string]TemplateStorageUsage),
 	}
 
+	// Collect snapshot maps under read lock first so any store lookups for
+	// orphaned/terminated disk files happen cleanly outside the mutex.
 	s.mu.RLock()
+	snaps := make([]cachedNodeSnapshot, 0, len(s.nodeSnaps))
 	for _, cached := range s.nodeSnaps {
+		snaps = append(snaps, cached)
+	}
+	s.mu.RUnlock()
+
+	terminatedCache := make(map[string]bool)
+	isTerminatedOrInternal := func(sid string) bool {
+		if IsInternalTemplateBuildSandbox(sid, nil) {
+			return true
+		}
+		if _, active := stateByID[sid]; active {
+			return false
+		}
+		if cached, ok := terminatedCache[sid]; ok {
+			return cached
+		}
+		row, err := s.store.GetSandboxState(ctx, sid)
+		term := err == nil && row != nil && row.State == StateTerminated
+		terminatedCache[sid] = term
+		return term
+	}
+
+	for _, cached := range snaps {
 		st := cached.Snapshot.Storage
 		if st.Status == StorageStatusBlind {
 			continue
 		}
 		for sid, sbStorage := range st.Sandboxes {
+			if isTerminatedOrInternal(sid) {
+				continue
+			}
 			row := stateByID[sid]
 			resp.EphemeralRootfs[sid] = composeSandboxStorageView(row, &sbStorage, nil)
 		}
 		// Only include pause images for sandboxes that are ACTUALLY paused
-		// (prevents billing leftover pause files after resume!).
+		// (prevents billing leftover pause files after resume or termination!).
 		for sid, pi := range st.PauseImages {
+			if isTerminatedOrInternal(sid) {
+				continue
+			}
 			row, known := stateByID[sid]
 			if known && row.State != StatePaused {
 				continue
@@ -1248,7 +1287,6 @@ func (s *Service) QueryStorageBreakdown(ctx context.Context) (StorageBreakdownRe
 			}
 		}
 	}
-	s.mu.RUnlock()
 
 	// Ensure any active sandbox without a measured node reading still appears
 	// with explicit BasisDeclared (honesty rule).
@@ -1259,9 +1297,22 @@ func (s *Service) QueryStorageBreakdown(ctx context.Context) (StorageBreakdownRe
 	}
 
 	if len(resp.BlindNodes) > 0 {
-		if len(s.nodeSnaps) == 0 {
+		if len(snaps) == 0 {
 			resp.Status = StorageStatusBlind
 		} else {
+			resp.Status = StorageStatusPartial
+		}
+	} else if len(resp.EphemeralRootfs) > 0 {
+		measuredCount := 0
+		declaredCount := 0
+		for _, view := range resp.EphemeralRootfs {
+			if view.Basis == BasisMeasured {
+				measuredCount++
+			} else {
+				declaredCount++
+			}
+		}
+		if measuredCount == 0 && declaredCount > 0 {
 			resp.Status = StorageStatusPartial
 		}
 	}

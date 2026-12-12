@@ -286,11 +286,13 @@ func (s *Store) ListFleet(ctx context.Context, q FleetQuery) ([]SandboxStateRow,
 	var summary FleetSummary
 	for _, r := range allForSummary {
 		summary.Total++
-		if r.Unattributed {
-			summary.Unattributed++
-		}
-		if r.PauseLocked {
-			summary.PauseLocked++
+		if r.State != StateTerminated {
+			if r.Unattributed {
+				summary.Unattributed++
+			}
+			if r.PauseLocked {
+				summary.PauseLocked++
+			}
 		}
 		switch r.State {
 		case StateRunning:
@@ -347,6 +349,19 @@ func (s *Store) ListExpiredHardDeadlineSandboxes(ctx context.Context, now time.T
 	err := s.db.WithContext(ctx).
 		Where("state <> ? AND hard_deadline_at IS NOT NULL AND hard_deadline_at <= ?", StateTerminated, now.UTC()).
 		Order("hard_deadline_at ASC").
+		Find(&rows).Error
+	return rows, err
+}
+
+// ListActiveSandboxes returns all non-terminated sandboxes across the fleet.
+func (s *Store) ListActiveSandboxes(ctx context.Context) ([]SandboxStateRow, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("metering store: db is nil")
+	}
+	var rows []SandboxStateRow
+	err := s.db.WithContext(ctx).
+		Where("state <> ?", StateTerminated).
+		Order("sandbox_id ASC").
 		Find(&rows).Error
 	return rows, err
 }

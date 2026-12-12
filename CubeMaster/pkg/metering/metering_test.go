@@ -906,3 +906,141 @@ func TestDiscoveryRaceMergesSpecAndStorageEmitsWindowSeconds(t *testing.T) {
 		t.Fatalf("StopTenant clobbered policy HardMaxLifetimeSeconds: %+v (err=%v)", pol, err)
 	}
 }
+
+type fakeNodeFetcher struct {
+	snaps map[string]NodeMeteringSnapshot
+}
+
+func (f *fakeNodeFetcher) FetchNode(_ context.Context, target NodeTarget) (NodeMeteringSnapshot, error) {
+	return f.snaps[target.NodeID], nil
+}
+
+func TestCanaryAttributionTemplateBuildFilterStateDriftAndZombieReconciliation(t *testing.T) {
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	op := newFakeOperator()
+	op.nodes = []NodeTarget{{NodeID: "node-1", NodeIP: "10.0.0.1", HTTPPort: 9998}}
+	fetcher := &fakeNodeFetcher{snaps: make(map[string]NodeMeteringSnapshot)}
+	svc := NewService(ServiceOptions{
+		Store:       st,
+		Operator:    op,
+		NodeFetcher: fetcher,
+		Now:         func() time.Time { return now },
+	})
+	ctx := context.Background()
+
+	// 1. Canary probe must be attributed to system:canary (Unattributed=false).
+	if err := svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-canary-1", InstanceType: "cubebox", CPUMilli: 1000, MemoryMB: 512,
+		NodeID: "node-1", NodeIP: "10.0.0.1",
+		Metadata:   map[string]string{"corevelos.canary": "true"},
+		OccurredAt: now,
+	}); err != nil {
+		t.Fatalf("RecordCreate canary: %v", err)
+	}
+	canaryView, err := svc.GetSandboxView(ctx, "sbx-canary-1")
+	if err != nil {
+		t.Fatalf("GetSandboxView canary: %v", err)
+	}
+	if canaryView.Unattributed || canaryView.Subject != "system:canary" {
+		t.Fatalf("canary expected system:canary unattributed=false, got %+v", canaryView)
+	}
+	_ = svc.RecordTerminate(ctx, "sbx-canary-1", "request", now.Add(time.Second))
+
+	// 2. Terminated unattributed sandbox must NOT inflate active FleetSummary.Unattributed.
+	_ = svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-old-unattr", InstanceType: "cubebox", CPUMilli: 1000, MemoryMB: 512,
+		NodeID: "node-1", NodeIP: "10.0.0.1", OccurredAt: now,
+	})
+	_ = svc.RecordTerminate(ctx, "sbx-old-unattr", "request", now.Add(2*time.Second))
+
+	// 3. Seed a legacy tpl-*_0 zombie row + a real running sandbox + a running sandbox that Cubelet reports paused.
+	_ = st.UpsertSandboxState(ctx, &SandboxStateRow{
+		SandboxID: "tpl-46e4849a-0759-4bc4-b42f-d919c871e305_0",
+		Subject:   UnattributedSubject, Unattributed: true,
+		NodeID: "node-1", NodeIP: "10.0.0.1", State: StateRunning,
+		CreatedAt: now, StartedAt: now, LastTransitionAt: now,
+	})
+	_ = svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-drifted", InstanceType: "cubebox", CPUMilli: 1000, MemoryMB: 512,
+		NodeID: "node-1", NodeIP: "10.0.0.1",
+		Metadata: map[string]string{"corevelos.owner": "user_1"}, OccurredAt: now,
+	})
+	_ = svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-zombie", InstanceType: "cubebox", CPUMilli: 1000, MemoryMB: 512,
+		NodeID: "node-1", NodeIP: "10.0.0.1",
+		Metadata: map[string]string{"corevelos.owner": "user_1"}, OccurredAt: now,
+	})
+
+	// Advance clock past grace period (90s) and run two clean cluster sweeps where:
+	// - tpl-*_0 appears in Compute (must be ignored & legacy row terminated!)
+	// - sbx-drifted is reported as "paused" by Cubelet (must reconcile to StatePaused!)
+	// - sbx-zombie is completely absent from node-1 (must terminate on sweep #2!)
+	// - sbx-old-unattr has an orphaned storage file on disk (must NOT appear in QueryStorageBreakdown!)
+	now = now.Add(90 * time.Second)
+	fetcher.snaps["node-1"] = NodeMeteringSnapshot{
+		SchemaVersion: "v1", NodeID: "node-1", CollectedAt: now,
+		Compute: []SandboxComputeMetrics{
+			{SandboxID: "tpl-46e4849a-0759-4bc4-b42f-d919c871e305_0", State: "running"},
+			{SandboxID: "sbx-drifted", State: "paused"},
+		},
+		Storage: NodeStorageMetrics{
+			Status: StorageStatusMeasured,
+			Sandboxes: map[string]SandboxStorageUsage{
+				"sbx-old-unattr": {Basis: BasisMeasured, EphemeralRootfsBytes: 800 * 1024 * 1024},
+			},
+		},
+	}
+
+	// Sweep 1: cleans tpl-*_0 immediately, transitions sbx-drifted -> paused, counts 1 miss for sbx-zombie.
+	if err := svc.CollectAllNodesOnce(ctx); err != nil {
+		t.Fatalf("CollectAllNodesOnce 1: %v", err)
+	}
+	tplRow, _ := st.GetSandboxState(ctx, "tpl-46e4849a-0759-4bc4-b42f-d919c871e305_0")
+	if tplRow.State != StateTerminated {
+		t.Fatalf("expected legacy tpl-*_0 zombie to terminate on sweep 1, got %s", tplRow.State)
+	}
+	driftRow, _ := st.GetSandboxState(ctx, "sbx-drifted")
+	if driftRow.State != StatePaused {
+		t.Fatalf("expected sbx-drifted to reconcile to paused, got %s", driftRow.State)
+	}
+	zombieAfter1, _ := st.GetSandboxState(ctx, "sbx-zombie")
+	if zombieAfter1.State != StateRunning {
+		t.Fatalf("expected sbx-zombie to remain running after only 1 absent sweep, got %s", zombieAfter1.State)
+	}
+
+	// Sweep 2: sbx-zombie hits 2 consecutive absent sweeps -> terminated!
+	now = now.Add(15 * time.Second)
+	snap2 := fetcher.snaps["node-1"]
+	snap2.CollectedAt = now
+	fetcher.snaps["node-1"] = snap2
+	if err := svc.CollectAllNodesOnce(ctx); err != nil {
+		t.Fatalf("CollectAllNodesOnce 2: %v", err)
+	}
+	zombieAfter2, _ := st.GetSandboxState(ctx, "sbx-zombie")
+	if zombieAfter2.State != StateTerminated || zombieAfter2.TerminationReason != "reconciled_absent" {
+		t.Fatalf("expected sbx-zombie terminated with reconciled_absent on sweep 2, got state=%s reason=%s", zombieAfter2.State, zombieAfter2.TerminationReason)
+	}
+
+	// Verify FleetSummary: only sbx-drifted is active (paused), 0 running, 0 active unattributed!
+	fleet, err := svc.QueryFleet(ctx, FleetQuery{IncludeTerminated: false})
+	if err != nil {
+		t.Fatalf("QueryFleet: %v", err)
+	}
+	if fleet.Summary.Running != 0 || fleet.Summary.Paused != 1 || fleet.Summary.Unattributed != 0 {
+		t.Fatalf("unexpected fleet summary: %+v", fleet.Summary)
+	}
+
+	// Verify orphaned disk file of terminated sbx-old-unattr is excluded from QueryStorageBreakdown.
+	breakdown, err := svc.QueryStorageBreakdown(ctx)
+	if err != nil {
+		t.Fatalf("QueryStorageBreakdown: %v", err)
+	}
+	if _, leaked := breakdown.EphemeralRootfs["sbx-old-unattr"]; leaked {
+		t.Fatalf("terminated sandbox orphaned disk file leaked into QueryStorageBreakdown")
+	}
+	// sbx-drifted is paused with no measured storage file -> declared -> status must be partial, not green measured!
+	if breakdown.Status != StorageStatusPartial {
+		t.Fatalf("expected StorageStatusPartial when active sandbox only has declared storage, got %s", breakdown.Status)
+	}
+}

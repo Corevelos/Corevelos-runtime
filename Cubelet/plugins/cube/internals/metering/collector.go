@@ -116,6 +116,33 @@ func (c *NodeMeteringCollector) Collect(ctx context.Context) NodeMeteringSnapsho
 	return snap
 }
 
+// isInternalTemplateBuildSandbox identifies transient template-build microVMs
+// launched directly on Cubelet (e.g. "tpl-<template-id>_0") so they are never
+// reported as unattributed customer sandboxes.
+func isInternalTemplateBuildSandbox(sandboxID string, labels map[string]string) bool {
+	if strings.HasPrefix(sandboxID, "tpl-") {
+		if idx := strings.LastIndex(sandboxID, "_"); idx > len("tpl-") && idx < len(sandboxID)-1 {
+			allDigits := true
+			for _, r := range sandboxID[idx+1:] {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
+		}
+	}
+	if labels != nil {
+		if strings.EqualFold(strings.TrimSpace(labels["cube.template.build"]), "true") ||
+			strings.EqualFold(strings.TrimSpace(labels["corevelos.internal"]), "true") {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *NodeMeteringCollector) collectCompute(now time.Time) []SandboxComputeMetrics {
 	byID := make(map[string]*SandboxComputeMetrics)
 
@@ -128,7 +155,7 @@ func (c *NodeMeteringCollector) collectCompute(now time.Time) []SandboxComputeMe
 			if sid == "" {
 				sid = cb.ID
 			}
-			if sid == "" {
+			if sid == "" || isInternalTemplateBuildSandbox(sid, cb.Labels) {
 				continue
 			}
 			entry := &SandboxComputeMetrics{
@@ -143,6 +170,9 @@ func (c *NodeMeteringCollector) collectCompute(now time.Time) []SandboxComputeMe
 	if c.opts.ResourceCache != nil {
 		if latestList, err := c.opts.ResourceCache.ListLatest(resourcemetrics.ResourceScopeAll, now); err == nil {
 			for _, item := range latestList {
+				if isInternalTemplateBuildSandbox(item.SandboxID, nil) {
+					continue
+				}
 				entry, ok := byID[item.SandboxID]
 				if !ok {
 					entry = &SandboxComputeMetrics{
