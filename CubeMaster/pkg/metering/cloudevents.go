@@ -146,6 +146,15 @@ func ExtractAttribution(metadata map[string]string) Attribution {
 				Unattributed: false,
 			}
 		}
+		if get("corevelos.probe") != "" {
+			// Operator verification scripts tag their VMs with corevelos.probe.
+			return Attribution{
+				Subject:      "system:probe",
+				TenantID:     "system:probe",
+				ProjectID:    project,
+				Unattributed: false,
+			}
+		}
 		return Attribution{
 			Subject:      UnattributedSubject,
 			TenantID:     "",

@@ -28,7 +28,11 @@ type NodeMeteringSnapshot struct {
 	SchemaVersion string                  `json:"schema_version"`
 	NodeID        string                  `json:"node_id"`
 	CollectedAt   time.Time               `json:"collected_at"`
-	Compute       []SandboxComputeMetrics `json:"compute"`
+	// InventoryAvailable is true only when Compute was enumerated from the
+	// node's authoritative CubeBox store, so an absent sandbox is real evidence
+	// of termination rather than a telemetry gap.
+	InventoryAvailable bool                    `json:"inventory_available"`
+	Compute            []SandboxComputeMetrics `json:"compute"`
 	Storage       NodeStorageMetrics      `json:"storage"`
 	Network       NodeNetworkMetrics      `json:"network"`
 }

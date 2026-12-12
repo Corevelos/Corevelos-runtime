@@ -946,6 +946,12 @@ func TestCanaryAttributionTemplateBuildFilterStateDriftAndZombieReconciliation(t
 		t.Fatalf("canary expected system:canary unattributed=false, got %+v", canaryView)
 	}
 	_ = svc.RecordTerminate(ctx, "sbx-canary-1", "request", now.Add(time.Second))
+	if attr := ExtractAttribution(map[string]string{"corevelos.probe": "velos-permissions"}); attr.Unattributed || attr.Subject != "system:probe" {
+		t.Fatalf("operator probe expected system:probe, got %+v", attr)
+	}
+	if attr := ExtractAttribution(map[string]string{"foo": "bar"}); !attr.Unattributed || attr.Subject != UnattributedSubject {
+		t.Fatalf("ownerless sandbox must stay unattributed, got %+v", attr)
+	}
 
 	// 2. Terminated unattributed sandbox must NOT inflate active FleetSummary.Unattributed.
 	_ = svc.RecordCreate(ctx, CreateRecord{
@@ -971,6 +977,13 @@ func TestCanaryAttributionTemplateBuildFilterStateDriftAndZombieReconciliation(t
 		NodeID: "node-1", NodeIP: "10.0.0.1",
 		Metadata: map[string]string{"corevelos.owner": "user_1"}, OccurredAt: now,
 	})
+	// Live sandbox on a node missing from CubeMaster's node cache: it must NEVER be
+	// reaped, because absence from polled nodes is not evidence of termination.
+	_ = svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-other-node", InstanceType: "cubebox", CPUMilli: 1000, MemoryMB: 512,
+		NodeID: "node-9", NodeIP: "10.0.0.9",
+		Metadata: map[string]string{"corevelos.owner": "user_2"}, OccurredAt: now,
+	})
 
 	// Advance clock past grace period (90s) and run two clean cluster sweeps where:
 	// - tpl-*_0 appears in Compute (must be ignored & legacy row terminated!)
@@ -979,7 +992,7 @@ func TestCanaryAttributionTemplateBuildFilterStateDriftAndZombieReconciliation(t
 	// - sbx-old-unattr has an orphaned storage file on disk (must NOT appear in QueryStorageBreakdown!)
 	now = now.Add(90 * time.Second)
 	fetcher.snaps["node-1"] = NodeMeteringSnapshot{
-		SchemaVersion: "v1", NodeID: "node-1", CollectedAt: now,
+		SchemaVersion: "v1", NodeID: "node-1", CollectedAt: now, InventoryAvailable: true,
 		Compute: []SandboxComputeMetrics{
 			{SandboxID: "tpl-46e4849a-0759-4bc4-b42f-d919c871e305_0", State: "running"},
 			{SandboxID: "sbx-drifted", State: "paused"},
@@ -1021,6 +1034,11 @@ func TestCanaryAttributionTemplateBuildFilterStateDriftAndZombieReconciliation(t
 	if zombieAfter2.State != StateTerminated || zombieAfter2.TerminationReason != "reconciled_absent" {
 		t.Fatalf("expected sbx-zombie terminated with reconciled_absent on sweep 2, got state=%s reason=%s", zombieAfter2.State, zombieAfter2.TerminationReason)
 	}
+	otherNode, _ := st.GetSandboxState(ctx, "sbx-other-node")
+	if otherNode.State != StateRunning {
+		t.Fatalf("sandbox on an unpolled node must never be reaped, got %s", otherNode.State)
+	}
+	_ = svc.RecordTerminate(ctx, "sbx-other-node", "request", now)
 
 	// Verify FleetSummary: only sbx-drifted is active (paused), 0 running, 0 active unattributed!
 	fleet, err := svc.QueryFleet(ctx, FleetQuery{IncludeTerminated: false})
@@ -1042,5 +1060,37 @@ func TestCanaryAttributionTemplateBuildFilterStateDriftAndZombieReconciliation(t
 	// sbx-drifted is paused with no measured storage file -> declared -> status must be partial, not green measured!
 	if breakdown.Status != StorageStatusPartial {
 		t.Fatalf("expected StorageStatusPartial when active sandbox only has declared storage, got %s", breakdown.Status)
+	}
+}
+
+func TestAbsentReapingRequiresAuthoritativeNodeInventory(t *testing.T) {
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	op := newFakeOperator()
+	op.nodes = []NodeTarget{{NodeID: "node-1", NodeIP: "10.0.0.1", HTTPPort: 9998}}
+	fetcher := &fakeNodeFetcher{snaps: make(map[string]NodeMeteringSnapshot)}
+	svc := NewService(ServiceOptions{
+		Store: st, Operator: op, NodeFetcher: fetcher,
+		Now: func() time.Time { return now },
+	})
+	ctx := context.Background()
+	_ = svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: "sbx-live", InstanceType: "cubebox", CPUMilli: 1000, MemoryMB: 512,
+		NodeID: "node-1", NodeIP: "10.0.0.1",
+		Metadata: map[string]string{"corevelos.owner": "user_1"}, OccurredAt: now,
+	})
+	// An older Cubelet (or one whose CubeBox store failed to wire) returns an
+	// empty compute list WITHOUT inventory_available. Repeated sweeps must never
+	// mark the live sandbox terminated.
+	for i := 0; i < 4; i++ {
+		now = now.Add(60 * time.Second)
+		fetcher.snaps["node-1"] = NodeMeteringSnapshot{SchemaVersion: "v1", NodeID: "node-1", CollectedAt: now}
+		if err := svc.CollectAllNodesOnce(ctx); err != nil {
+			t.Fatalf("sweep %d: %v", i, err)
+		}
+	}
+	row, _ := st.GetSandboxState(ctx, "sbx-live")
+	if row.State != StateRunning {
+		t.Fatalf("sandbox must stay running when node inventory is not authoritative, got %s", row.State)
 	}
 }

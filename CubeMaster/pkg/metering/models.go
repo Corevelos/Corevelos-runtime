@@ -139,7 +139,11 @@ type NodeMeteringSnapshot struct {
 	SchemaVersion string                  `json:"schema_version"`
 	NodeID        string                  `json:"node_id"`
 	CollectedAt   time.Time               `json:"collected_at"`
-	Compute       []SandboxComputeMetrics `json:"compute"`
+	// InventoryAvailable is reported by Cubelet when Compute was enumerated from
+	// its authoritative CubeBox store. Older Cubelets omit it (false), which
+	// disables absent-sandbox reaping for that node (fail-safe).
+	InventoryAvailable bool                    `json:"inventory_available"`
+	Compute            []SandboxComputeMetrics `json:"compute"`
 	Storage       NodeStorageMetrics      `json:"storage"`
 	Network       NodeNetworkMetrics      `json:"network"`
 }

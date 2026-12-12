@@ -264,7 +264,15 @@ func TestCollectComputeSkipsInternalTemplateBuildVMs(t *testing.T) {
 	})
 
 	snap := collector.Collect(context.Background())
+	if !snap.InventoryAvailable {
+		t.Fatalf("expected inventory_available=true when CubeBox inventory is wired")
+	}
 	if len(snap.Compute) != 1 || snap.Compute[0].SandboxID != "sbx-customer-1" {
 		t.Fatalf("expected only customer sandbox in compute snapshot, got %+v", snap.Compute)
+	}
+
+	unwired := NewNodeMeteringCollector(CollectorOptions{NodeID: "node-1", Now: func() time.Time { return now }})
+	if unwired.Collect(context.Background()).InventoryAvailable {
+		t.Fatalf("expected inventory_available=false without a CubeBox inventory")
 	}
 }

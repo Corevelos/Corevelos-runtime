@@ -76,7 +76,7 @@ const (
 // telemetry caches, computes epoch-aware compute & network deltas, reconciles
 // state-aware storage (never double-counting stale pause images), emits
 // idempotent CloudEvents usage records, and reconciles zombie/drifted sandboxes
-// whenever every compute node reported cleanly.
+// on nodes whose authoritative inventory was verified this sweep.
 func (s *Service) CollectAllNodesOnce(ctx context.Context) error {
 	if s == nil || s.store == nil || s.opts.Operator == nil || s.opts.NodeFetcher == nil {
 		return nil
@@ -86,16 +86,18 @@ func (s *Service) CollectAllNodesOnce(ctx context.Context) error {
 		return err
 	}
 	observedAnywhere := make(map[string]struct{})
-	allNodesHealthy := len(nodes) > 0
-	polledCount := 0
+	// verifiedNodes holds NodeID and NodeIP keys of nodes that answered this
+	// sweep with an authoritative CubeBox inventory. Absent-sandbox reaping is
+	// scoped to these nodes only, so an unreachable node, a node missing from
+	// the node cache, or an older Cubelet without inventory can never cause a
+	// live sandbox to be marked terminated.
+	verifiedNodes := make(map[string]struct{})
 	for _, target := range nodes {
 		if target.NodeIP == "" {
 			continue
 		}
-		polledCount++
 		snap, fetchErr := s.opts.NodeFetcher.FetchNode(ctx, target)
 		if fetchErr != nil {
-			allNodesHealthy = false
 			s.mu.Lock()
 			s.blindNodes[target.NodeID] = fetchErr.Error()
 			s.mu.Unlock()
@@ -112,25 +114,28 @@ func (s *Service) CollectAllNodesOnce(ctx context.Context) error {
 			}
 		}
 		if err := s.IngestNodeSnapshot(ctx, target.NodeID, target.NodeIP, snap); err != nil {
-			allNodesHealthy = false
 			continue
 		}
+		if snap.InventoryAvailable {
+			if target.NodeID != "" {
+				verifiedNodes[target.NodeID] = struct{}{}
+			}
+			verifiedNodes[target.NodeIP] = struct{}{}
+		}
 	}
-	if allNodesHealthy && polledCount > 0 {
-		s.reconcileAbsentSandboxes(ctx, observedAnywhere, s.now().UTC())
-	}
+	s.reconcileAbsentSandboxes(ctx, observedAnywhere, verifiedNodes, s.now().UTC())
 	return nil
 }
 
-// reconcileAbsentSandboxes self-heals stale sandbox state rows when every
-// healthy compute node was polled cleanly:
+// reconcileAbsentSandboxes self-heals stale sandbox state rows:
 //   - Pre-existing internal template-build VMs (`tpl-*_0`) are marked terminated
 //     immediately without emitting customer billing events.
-//   - Active running/pausing/resuming sandboxes absent across ALL compute nodes
-//     for `absentSweepsBeforeReap` consecutive clean sweeps (and older than
-//     `absentReconcileGracePeriod`) are closed via RecordTerminate so zombies
+//   - Active running/pausing/resuming sandboxes whose node was verified this
+//     sweep, that are absent from every node's inventory for
+//     `absentSweepsBeforeReap` consecutive verified sweeps (and older than
+//     `absentReconcileGracePeriod`), are closed via RecordTerminate so zombies
 //     never linger in fleet telemetry or control-plane usage intervals.
-func (s *Service) reconcileAbsentSandboxes(ctx context.Context, observedAnywhere map[string]struct{}, now time.Time) {
+func (s *Service) reconcileAbsentSandboxes(ctx context.Context, observedAnywhere, verifiedNodes map[string]struct{}, now time.Time) {
 	activeRows, err := s.store.ListActiveSandboxes(ctx)
 	if err != nil {
 		return
@@ -167,6 +172,16 @@ func (s *Service) reconcileAbsentSandboxes(ctx context.Context, observedAnywhere
 		// Paused sandboxes may be offloaded to remote/S3 snapshot storage without a
 		// local node entry; only reap running/pausing/resuming rows that disappeared.
 		if row.State != StateRunning && row.State != StatePausing && row.State != StateResuming {
+			continue
+		}
+		_, nodeByID := verifiedNodes[row.NodeID]
+		_, nodeByIP := verifiedNodes[row.NodeIP]
+		if (row.NodeID == "" || !nodeByID) && (row.NodeIP == "" || !nodeByIP) {
+			// Owning node unknown or not verified this sweep: no evidence of
+			// absence, so restart the consecutive-miss count.
+			s.mu.Lock()
+			delete(s.absentSweepCount, row.SandboxID)
+			s.mu.Unlock()
 			continue
 		}
 		if now.Sub(row.CreatedAt.UTC()) < absentReconcileGracePeriod ||

@@ -106,10 +106,11 @@ func (c *NodeMeteringCollector) Collect(ctx context.Context) NodeMeteringSnapsho
 	defer cancel()
 
 	snap := NodeMeteringSnapshot{
-		SchemaVersion: SchemaVersionV1,
-		NodeID:        c.opts.NodeID,
-		CollectedAt:   now,
-		Compute:       c.collectCompute(now),
+		SchemaVersion:      SchemaVersionV1,
+		NodeID:             c.opts.NodeID,
+		CollectedAt:        now,
+		InventoryAvailable: c.opts.Inventory != nil,
+		Compute:            c.collectCompute(now),
 		Storage:       ScanNodeStorage(scanCtx, c.opts.StorageConfig),
 		Network:       c.collectNetwork(scanCtx),
 	}
