@@ -99,6 +99,19 @@ if [[ -n "${CUBE_CUBESTOR_META_PASSWORD:-}" ]]; then
   export META_PASSWORD="${CUBE_CUBESTOR_META_PASSWORD}"
   meta_env_args+=(--env META_PASSWORD)
 fi
+region="${CUBE_CUBESTOR_REGION:-}"
+if [[ -z "${region}" && "${bucket}" =~ ^https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com/ ]]; then
+  region="auto"
+fi
+if [[ -n "${region}" ]]; then
+  export AWS_REGION="${region}"
+  meta_env_args+=(--env AWS_REGION)
+fi
+extra_format_opts=()
+if [[ -n "${CUBE_CUBESTOR_EXTRA_FORMAT_OPTS:-}" ]]; then
+  # shellcheck disable=SC2206
+  extra_format_opts=(${CUBE_CUBESTOR_EXTRA_FORMAT_OPTS})
+fi
 log "initializing Cubestor JuiceFS volume ${name} when absent"
 ACCESS_KEY="${access_key}" SECRET_KEY="${secret_key}" \
 docker run --rm --env ACCESS_KEY --env SECRET_KEY "${meta_env_args[@]}" \
@@ -108,6 +121,7 @@ docker run --rm --env ACCESS_KEY --env SECRET_KEY "${meta_env_args[@]}" \
   --bucket "${bucket}" \
   --block-size "${CUBE_CUBESTOR_BLOCK_SIZE:-1M}" \
   --compress "${CUBE_CUBESTOR_COMPRESS:-lz4}" \
+  "${extra_format_opts[@]}" \
   "${CUBE_CUBESTOR_META_URL}" "${name}"
 docker run --rm "${meta_env_args[@]}" --entrypoint juicefs "${image}" \
   status "${CUBE_CUBESTOR_META_URL}" >/dev/null

@@ -33,8 +33,10 @@ type Config struct {
 	ObjectsRoot         string           `toml:"objects_root"`
 	PauseSnapshotsRoot  string           `toml:"pause_snapshots_root"`
 	SnapshotsRoot       string           `toml:"snapshots_root"`
-	CubestorLocalRoot   string           `toml:"cubestor_local_root"`
-	VolumeMountsRoot    string           `toml:"volume_mounts_root"`
+	CubestorLocalRoot    string           `toml:"cubestor_local_root"`
+	CubestorSharedRoot   string           `toml:"cubestor_shared_root"`
+	CubestorPackagesRoot string           `toml:"cubestor_packages_root"`
+	VolumeMountsRoot     string           `toml:"volume_mounts_root"`
 	HostDirMountsRoot   string           `toml:"hostdir_mounts_root"`
 	TemplateExt4Root    string           `toml:"template_ext4_root"`
 }
@@ -153,6 +155,12 @@ func init() {
 			}
 			if cfg.CubestorLocalRoot != "" {
 				storageCfg.CubestorLocalRoot = cfg.CubestorLocalRoot
+			}
+			if cfg.CubestorSharedRoot != "" {
+				storageCfg.CubestorSharedRoot = cfg.CubestorSharedRoot
+			}
+			if cfg.CubestorPackagesRoot != "" {
+				storageCfg.CubestorPackagesRoot = cfg.CubestorPackagesRoot
 			}
 			if cfg.VolumeMountsRoot != "" {
 				storageCfg.VolumeMountsRoot = cfg.VolumeMountsRoot
