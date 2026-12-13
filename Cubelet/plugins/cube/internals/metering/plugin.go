@@ -24,21 +24,21 @@ import (
 const PluginID = "metering"
 
 type Config struct {
-	Enabled             bool             `toml:"enabled"`
-	BearerToken         string           `toml:"bearer_token"`
-	AllowLoopbackNoAuth bool             `toml:"allow_loopback_no_auth"`
-	ScanTimeout         tomlext.Duration `toml:"scan_timeout"`
-	MaxConcurrentScans  int              `toml:"max_concurrent_scans"`
-	StorageBackend      string           `toml:"storage_backend"`
-	ObjectsRoot         string           `toml:"objects_root"`
-	PauseSnapshotsRoot  string           `toml:"pause_snapshots_root"`
-	SnapshotsRoot       string           `toml:"snapshots_root"`
+	Enabled              bool             `toml:"enabled"`
+	BearerToken          string           `toml:"bearer_token"`
+	AllowLoopbackNoAuth  bool             `toml:"allow_loopback_no_auth"`
+	ScanTimeout          tomlext.Duration `toml:"scan_timeout"`
+	MaxConcurrentScans   int              `toml:"max_concurrent_scans"`
+	StorageBackend       string           `toml:"storage_backend"`
+	ObjectsRoot          string           `toml:"objects_root"`
+	PauseSnapshotsRoot   string           `toml:"pause_snapshots_root"`
+	SnapshotsRoot        string           `toml:"snapshots_root"`
 	CubestorLocalRoot    string           `toml:"cubestor_local_root"`
 	CubestorSharedRoot   string           `toml:"cubestor_shared_root"`
 	CubestorPackagesRoot string           `toml:"cubestor_packages_root"`
 	VolumeMountsRoot     string           `toml:"volume_mounts_root"`
-	HostDirMountsRoot   string           `toml:"hostdir_mounts_root"`
-	TemplateExt4Root    string           `toml:"template_ext4_root"`
+	HostDirMountsRoot    string           `toml:"hostdir_mounts_root"`
+	TemplateExt4Root     string           `toml:"template_ext4_root"`
 }
 
 func defaultConfig() *Config {

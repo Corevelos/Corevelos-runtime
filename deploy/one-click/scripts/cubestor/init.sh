@@ -114,7 +114,7 @@ if [[ -n "${CUBE_CUBESTOR_EXTRA_FORMAT_OPTS:-}" ]]; then
 fi
 log "initializing Cubestor JuiceFS volume ${name} when absent"
 ACCESS_KEY="${access_key}" SECRET_KEY="${secret_key}" \
-docker run --rm --env ACCESS_KEY --env SECRET_KEY "${meta_env_args[@]}" \
+docker run --rm --network host --env ACCESS_KEY --env SECRET_KEY "${meta_env_args[@]}" \
   --entrypoint juicefs "${image}" format \
   --no-update \
   --storage "${storage}" \
@@ -123,6 +123,6 @@ docker run --rm --env ACCESS_KEY --env SECRET_KEY "${meta_env_args[@]}" \
   --compress "${CUBE_CUBESTOR_COMPRESS:-lz4}" \
   "${extra_format_opts[@]}" \
   "${CUBE_CUBESTOR_META_URL}" "${name}"
-docker run --rm "${meta_env_args[@]}" --entrypoint juicefs "${image}" \
+docker run --rm --network host "${meta_env_args[@]}" --entrypoint juicefs "${image}" \
   status "${CUBE_CUBESTOR_META_URL}" >/dev/null
 log "Cubestor JuiceFS volume is ready"

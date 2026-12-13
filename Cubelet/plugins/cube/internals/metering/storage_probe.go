@@ -61,13 +61,13 @@ func DefaultStorageProbeConfig(workPath, backend string) StorageProbeConfig {
 // pause images.
 func ScanNodeStorage(ctx context.Context, cfg StorageProbeConfig) NodeStorageMetrics {
 	report := NodeStorageMetrics{
-		Status:    StorageStatusMeasured,
-		Backend:   cfg.Backend,
-		Sandboxes: make(map[string]SandboxStorageUsage),
-		Snapshots: make(map[string]SnapshotStorageUsage),
+		Status:      StorageStatusMeasured,
+		Backend:     cfg.Backend,
+		Sandboxes:   make(map[string]SandboxStorageUsage),
+		Snapshots:   make(map[string]SnapshotStorageUsage),
 		PauseImages: make(map[string]PauseImageUsage),
-		Volumes:   make(map[string]VolumeStorageUsage),
-		Templates: make(map[string]TemplateStorageUsage),
+		Volumes:     make(map[string]VolumeStorageUsage),
+		Templates:   make(map[string]TemplateStorageUsage),
 	}
 
 	// 1. Discover pause-snapshot ownership first across primary + Cubestor

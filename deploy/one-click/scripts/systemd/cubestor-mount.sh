@@ -439,9 +439,15 @@ do_start() {
   if [[ "${CUBE_CUBESTOR_BUCKET:-}" =~ ^https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com/ ]] && [[ " ${EXTRA_OPTS} " != *" --backup-meta"* ]]; then
     EXTRA_OPTS+=" --backup-meta 0"
   fi
+  # Avoid colliding with any host JuiceFS volume client listening on 127.0.0.1:9567
+  # when mounting with --network host (needed for loopback Postgres/Redis metadata).
+  if [[ " ${EXTRA_OPTS} " != *" --metrics"* ]]; then
+    EXTRA_OPTS+=" --metrics ${CUBE_CUBESTOR_METRICS_ADDR:-127.0.0.1:9568}"
+  fi
   log "mounting JuiceFS at ${MOUNT_PATH}"
   # shellcheck disable=SC2086 # READ_OPTS and EXTRA_OPTS are option lists.
   docker run --rm --name "${CONTAINER_NAME}" \
+    --network host \
     --device /dev/fuse \
     --cap-add SYS_ADMIN \
     "${meta_env_args[@]}" \
