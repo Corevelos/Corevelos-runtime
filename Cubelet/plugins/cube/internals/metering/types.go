@@ -25,26 +25,26 @@ const (
 // NodeMeteringSnapshot is the point-in-time multi-tenant telemetry payload
 // returned by Cubelet's GET /v1/metering/node endpoint.
 type NodeMeteringSnapshot struct {
-	SchemaVersion string                  `json:"schema_version"`
-	NodeID        string                  `json:"node_id"`
-	CollectedAt   time.Time               `json:"collected_at"`
+	SchemaVersion string    `json:"schema_version"`
+	NodeID        string    `json:"node_id"`
+	CollectedAt   time.Time `json:"collected_at"`
 	// InventoryAvailable is true only when Compute was enumerated from the
 	// node's authoritative CubeBox store, so an absent sandbox is real evidence
 	// of termination rather than a telemetry gap.
 	InventoryAvailable bool                    `json:"inventory_available"`
 	Compute            []SandboxComputeMetrics `json:"compute"`
-	Storage       NodeStorageMetrics      `json:"storage"`
-	Network       NodeNetworkMetrics      `json:"network"`
+	Storage            NodeStorageMetrics      `json:"storage"`
+	Network            NodeNetworkMetrics      `json:"network"`
 }
 
 // SandboxComputeMetrics carries allocated metadata and separate host_sandbox vs
 // guest_workload telemetry domains. The two domains are intentionally separate
 // and must never be summed into a single total.
 type SandboxComputeMetrics struct {
-	SandboxID     string                      `json:"sandbox_id"`
-	State         string                      `json:"state"`
-	Labels        map[string]string           `json:"labels,omitempty"`
-	HostSandbox   *HostSandboxComputeMetrics  `json:"host_sandbox,omitempty"`
+	SandboxID     string                       `json:"sandbox_id"`
+	State         string                       `json:"state"`
+	Labels        map[string]string            `json:"labels,omitempty"`
+	HostSandbox   *HostSandboxComputeMetrics   `json:"host_sandbox,omitempty"`
 	GuestWorkload *GuestWorkloadComputeMetrics `json:"guest_workload,omitempty"`
 }
 

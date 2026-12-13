@@ -106,6 +106,9 @@ jobs:
           - component: cube-proxy
             context: CubeProxy
             dockerfile: CubeProxy/Dockerfile
+          - component: cubestord
+            context: .
+            dockerfile: deploy/one-click/cubestord/Dockerfile
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -314,6 +317,7 @@ jobs:
           - \`ghcr.io/${REPO_LOWER}/cube-lifecycle-manager:${VERSION}\`
           - \`ghcr.io/${REPO_LOWER}/cube-egress:${VERSION}\`
           - \`ghcr.io/${REPO_LOWER}/cube-proxy:${VERSION}\`
+          - \`ghcr.io/${REPO_LOWER}/cubestord:${VERSION}\`
 
           ## Upgrade Existing One-Click Node (amd64)
           \`\`\`bash
@@ -323,6 +327,7 @@ jobs:
           sudo CUBE_SANDBOX_CUBE_LCM_IMAGE="ghcr.io/${REPO_LOWER}/cube-lifecycle-manager:${VERSION}" \
                CUBE_SANDBOX_CUBE_EGRESS_IMAGE="ghcr.io/${REPO_LOWER}/cube-egress:${VERSION}" \
                CUBE_SANDBOX_CUBE_PROXY_IMAGE="ghcr.io/${REPO_LOWER}/cube-proxy:${VERSION}" \
+               CUBE_CUBESTOR_CUBESTORD_IMAGE="ghcr.io/${REPO_LOWER}/cubestord:${VERSION}" \
                ./install.sh --mode=upgrade
           \`\`\`
           EOF

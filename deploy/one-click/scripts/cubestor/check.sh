@@ -371,7 +371,7 @@ if [[ -n "${CUBE_CUBESTOR_META_URL:-}" ]]; then
       export META_PASSWORD="${CUBE_CUBESTOR_META_PASSWORD}"
       meta_env_args+=(--env META_PASSWORD)
     fi
-    if docker run --rm "${meta_env_args[@]}" --entrypoint juicefs "${image}" \
+    if docker run --rm --network host "${meta_env_args[@]}" --entrypoint juicefs "${image}" \
         status "${CUBE_CUBESTOR_META_URL}" >"${status_json}" 2>/dev/null && [[ -s "${status_json}" ]]; then
       python3 - "${status_json}" <<'PY' || true
 import json

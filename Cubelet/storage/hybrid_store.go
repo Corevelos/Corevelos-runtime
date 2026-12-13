@@ -458,6 +458,15 @@ func (s *HybridStore) cloneWithFollow(ctx context.Context, source, destination, 
 			}
 		}
 	}
+	if source != destination && s.localDir != "" {
+		if _, statErr := os.Lstat(filepath.Join(s.localDir, destination)); statErr == nil {
+			if delErr := s.deleteObjectLocked(ctx, destination); delErr != nil {
+				return nil, fmt.Errorf("clean stale cubestor clone destination %s: %w", destination, delErr)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat cubestor clone destination %s: %w", destination, statErr)
+		}
+	}
 	cloneArgs := []string{"clone"}
 	if follow {
 		cloneArgs = append(cloneArgs, "--follow", "true")
@@ -466,6 +475,11 @@ func (s *HybridStore) cloneWithFollow(ctx context.Context, source, destination, 
 	if _, err := s.command(ctx, cloneArgs...); err != nil {
 		if strings.Contains(err.Error(), "already exists") {
 			return nil, fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, destination, kind)
+		}
+		if source != destination {
+			if cleanupErr := s.cleanupFailedCloneLocked(destination); cleanupErr != nil {
+				return nil, errors.Join(err, cleanupErr)
+			}
 		}
 		return nil, err
 	}
@@ -509,9 +523,13 @@ func (s *HybridStore) RollbackDeriveNewGen(ctx context.Context, sandboxID, sourc
 		return nil, err
 	}
 	if desiredSizeBytes > volume.SizeBytes {
-		resizeErr := fmt.Errorf("cubestor resize is not supported: source=%d requested=%d", volume.SizeBytes, desiredSizeBytes)
-		cleanupErr := s.DeleteByKind(context.Background(), name, cowKindSnapshot)
-		return nil, errors.Join(resizeErr, cleanupErr)
+		resizedBytes, resizeErr := s.resizeUnattached(ctx, name, desiredSizeBytes)
+		if resizeErr != nil {
+			cleanupErr := s.DeleteByKind(context.Background(), name, cowKindSnapshot)
+			return nil, errors.Join(resizeErr, cleanupErr)
+		}
+		volume.SizeBytes = resizedBytes
+		volume.Resized = true
 	}
 	dev, err := s.ResolveDevPath(ctx, name, cowKindSnapshot)
 	if err != nil {
@@ -521,6 +539,22 @@ func (s *HybridStore) RollbackDeriveNewGen(ctx context.Context, sandboxID, sourc
 	volume.FilePath = dev
 	volume.Gen = gen
 	return volume, nil
+}
+
+func (s *HybridStore) resizeUnattached(ctx context.Context, name string, desiredSizeBytes uint64) (uint64, error) {
+	if err := validateCubestorName(name); err != nil {
+		return 0, err
+	}
+	if desiredSizeBytes > ^uint64(0)-(4096-1) {
+		return 0, fmt.Errorf("cubestor object %s size overflows block alignment", name)
+	}
+	aligned := (desiredSizeBytes + 4095) &^ uint64(4095)
+	unlock := s.nameLocks.lock(name)
+	defer unlock()
+	if _, err := s.command(ctx, "resize", "--name", name, "--size", strconv.FormatUint(aligned, 10)); err != nil {
+		return 0, fmt.Errorf("resize cubestor volume %s to %d bytes: %w", name, aligned, err)
+	}
+	return aligned, nil
 }
 
 func (s *HybridStore) CreateTemplateBuildRootfs(ctx context.Context, templateID string, sizeBytes uint64) (*cowVolume, error) {
@@ -1091,6 +1125,12 @@ func (s *HybridStore) deleteLocked(ctx context.Context, name string) error {
 	if err := s.deactivateLocked(ctx, name); err != nil {
 		return err
 	}
+	return s.deleteObjectLocked(ctx, name)
+}
+
+// deleteObjectLocked removes the shared and local volume files for an object
+// that is not attached to a block device.
+func (s *HybridStore) deleteObjectLocked(ctx context.Context, name string) error {
 	// When cubestor.conf is configured, `delete --name <name>` reads both
 	// local-dir and shared-dir from the config file; pass explicit dirs only
 	// when running without a config file. Cleanup paths may call delete twice,
@@ -1110,6 +1150,24 @@ func (s *HybridStore) deleteLocked(ctx context.Context, name string) error {
 	}
 	s.forgetDevice(name)
 	return nil
+}
+
+// cleanupFailedCloneLocked removes partial destination files left behind when
+// `cubestorcli clone` fails abnormally (such as timeout/SIGKILL or context
+// cancellation). cubestorcli creates localDir/<destination> before copying to
+// shared storage, so if localDir/<destination> is absent we skip deletion to
+// avoid disturbing a pre-existing shared object created on another node.
+func (s *HybridStore) cleanupFailedCloneLocked(destination string) error {
+	if s.localDir == "" {
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(s.localDir, destination)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return s.deleteObjectLocked(context.Background(), destination)
 }
 
 type cubestorInfo struct {
@@ -1295,44 +1353,19 @@ func (s *HybridStore) GetMetrics(ctx context.Context) (map[string]uint64, error)
 	return metrics, nil
 }
 
-func (s *HybridStore) Close(ctx context.Context) error {
+// Close releases Cubelet's in-memory device tracking without detaching kernel
+// block devices. Running sandboxes (containerd-shim-cube-rs) and cubestord
+// outlive Cubelet restarts, so detaching attached NVMe/NBD devices here would
+// pull memory mappings and rootfs disks out from under live VMs. A restarted
+// Cubelet rediscovers surviving attachments on demand via findDevice.
+func (s *HybridStore) Close(_ context.Context) error {
 	if s == nil {
 		return nil
 	}
-	// Snapshot our attachments, then release the map lock: Close must not hold
-	// devMu across subprocess calls, or every concurrent attach would block on
-	// shutdown. Names are re-checked per object under their own name lock.
 	s.devMu.Lock()
-	pending := make(map[string]string, len(s.ownedDevice))
-	for name, device := range s.ownedDevice {
-		pending[name] = device
-	}
+	clear(s.ownedDevice)
+	clear(s.unattached)
+	clear(s.bindings)
 	s.devMu.Unlock()
-
-	var closeErr error
-	for name, device := range pending {
-		unlock := s.nameLocks.lock(name)
-		if !s.ownsDevice(name) {
-			// Another goroutine already detached it while we waited.
-			unlock()
-			continue
-		}
-		// Validate this exact worker rather than enumerating other devices.
-		actual, identityErr := s.deviceIdentity(device)
-		if identityErr != nil || actual.Name != name || actual.Socket != s.socketPath {
-			closeErr = errors.Join(closeErr, fmt.Errorf("cannot verify owned device %s for %s: %v", device, name, identityErr))
-			unlock()
-			continue
-		}
-		// cubestorcli nbd detach flushes the block device before NBD_DISCONNECT
-		// and waits for cubestord to release the local file lock.
-		if _, err := s.detachDevice(ctx, name, device); err != nil {
-			closeErr = errors.Join(closeErr, fmt.Errorf("detach cubestor object %s: %w", name, err))
-			unlock()
-			continue
-		}
-		s.forgetDevice(name)
-		unlock()
-	}
-	return closeErr
+	return nil
 }

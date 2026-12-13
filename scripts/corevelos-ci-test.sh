@@ -40,9 +40,10 @@ if [[ "${PHASE}" == "prebuild" ]]; then
 
   echo "=== ALL PRE-BUILD COREVELOS CHECKS PASSED ==="
 elif [[ "${PHASE}" == "postbuild" ]]; then
-  echo "=== [postbuild] Cubelet controller heartbeat timeout tests ==="
+  echo "=== [postbuild] Cubelet controller heartbeat timeout & Cubestor/rootfs storage tests ==="
   cd /workspace/Cubelet
   go test -count=1 -v ./plugins/controller -run '^TestCorevelos'
+  go test -count=1 ./storage -run 'TestHybridStore|TestCubestor|TestResize|TestLocalResume'
   echo "=== ALL POST-BUILD COREVELOS CHECKS PASSED ==="
 else
   echo "Unknown phase: ${PHASE}" >&2

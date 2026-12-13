@@ -227,3 +227,97 @@ func TestScanNodeStorage_BlindRootNeverFabricatesZeros(t *testing.T) {
 		t.Errorf("blind report must leave maps nil so consumers never interpret absence as zero: %+v", report)
 	}
 }
+
+func TestScanNodeStorage_CubestorOverlayAndMixedRolloutNoDoubleCount(t *testing.T) {
+	tmp := t.TempDir()
+	xfsObjects := filepath.Join(tmp, "xfs", "objects", "volumes")
+	cubestorLocal := filepath.Join(tmp, "cubestor", "local")
+	cubestorShared := filepath.Join(tmp, "cubestor", "share")
+	cubestorPackages := filepath.Join(tmp, "cubestor", "packages")
+
+	// 1. Existing XFS sandbox during mixed XFS + Cubestor rollout
+	writeSizedFile(t, filepath.Join(xfsObjects, "tpl-old-rootfs", "sb-sbx-xfs-rootfs-gen0"), 64*1024)
+
+	// 2. Running Cubestor sandbox present in both local (dirty 128 KiB) and R2 share (baseline 64 KiB):
+	// must take max (128 KiB), never sum (192 KiB).
+	writeSizedFile(t, filepath.Join(cubestorLocal, "sb-sbx-r2-rootfs-gen0"), 128*1024)
+	writeSizedFile(t, filepath.Join(cubestorShared, "sb-sbx-r2-rootfs-gen0"), 64*1024)
+
+	// 3. Paused Cubestor sandbox whose local layer was reclaimed down to a 4 KiB header
+	// while the full 256 KiB rootfs + 512 KiB memory image live on R2 share,
+	// with pause metadata under cubestor/packages/pause-snapshots/.
+	writeSizedFile(t, filepath.Join(cubestorLocal, "tpl-snap-p1-rootfs"), 4*1024)
+	writeSizedFile(t, filepath.Join(cubestorShared, "tpl-snap-p1-rootfs"), 256*1024)
+	writeSizedFile(t, filepath.Join(cubestorShared, "tpl-snap-p1-memory"), 512*1024)
+	pauseMeta := filepath.Join(cubestorPackages, "pause-snapshots", "snap-p1", "metadata", "sandbox_spec.json")
+	if err := os.MkdirAll(filepath.Dir(pauseMeta), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pauseMeta, []byte(`{"sandbox_id":"sbx-paused-r2"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Customer fs-only snapshot synced to R2 share with metadata in cubestor/share/snapshots/.
+	writeSizedFile(t, filepath.Join(cubestorShared, "tpl-snap-c1-rootfs"), 96*1024)
+	snapMeta := filepath.Join(cubestorShared, "snapshots", "snap-c1", "metadata", "catalog.json")
+	if err := os.MkdirAll(filepath.Dir(snapMeta), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snapMeta, []byte(`{"mode":"fs-only"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Pure Cubestor config (primary ObjectsRoot absent -> still Measured via Cubestor overlay)
+	pureReport := ScanNodeStorage(context.Background(), StorageProbeConfig{
+		Backend:              "cubestor",
+		ObjectsRoot:          filepath.Join(tmp, "cubestor", "objects", "volumes"),
+		CubestorLocalRoot:    cubestorLocal,
+		CubestorSharedRoot:   cubestorShared,
+		CubestorPackagesRoot: cubestorPackages,
+	})
+	if pureReport.Status != StorageStatusMeasured {
+		t.Fatalf("pure cubestor status = %q, want %q (err=%s)", pureReport.Status, StorageStatusMeasured, pureReport.Error)
+	}
+	sbR2, ok := pureReport.Sandboxes["sbx-r2"]
+	if !ok {
+		t.Fatalf("missing sbx-r2 in pure Cubestor report: %+v", pureReport.Sandboxes)
+	}
+	if sbR2.EphemeralRootfsBytes < 128*1024 || sbR2.EphemeralRootfsBytes >= 192*1024 {
+		t.Errorf("sbx-r2 bytes = %d, expected ~128KiB (max of local/share, never summed)", sbR2.EphemeralRootfsBytes)
+	}
+	pi, ok := pureReport.PauseImages["sbx-paused-r2"]
+	if !ok {
+		t.Fatalf("missing paused Cubestor sandbox sbx-paused-r2 in PauseImages: %+v", pureReport.PauseImages)
+	}
+	if pi.RootfsBytes < 256*1024 || pi.MemoryBytes < 512*1024 {
+		t.Errorf("reclaimed Cubestor pause image must reflect R2 share bytes, got: %+v", pi)
+	}
+	if _, leaked := pureReport.Snapshots["snap-p1"]; leaked {
+		t.Errorf("Cubestor pause image snap-p1 leaked into customer Snapshots")
+	}
+	snC1, ok := pureReport.Snapshots["snap-c1"]
+	if !ok || snC1.Mode != "fs-only" || snC1.RootfsBytes < 96*1024 {
+		t.Errorf("unexpected Cubestor R2 fs-only snapshot: %+v (ok=%v)", snC1, ok)
+	}
+
+	// 6. Mixed rollout node (Backend="xfs" with Cubestor overlay also active) must bill BOTH XFS and Cubestor VMs.
+	mixedReport := ScanNodeStorage(context.Background(), StorageProbeConfig{
+		Backend:              "xfs",
+		ObjectsRoot:          xfsObjects,
+		CubestorLocalRoot:    cubestorLocal,
+		CubestorSharedRoot:   cubestorShared,
+		CubestorPackagesRoot: cubestorPackages,
+	})
+	if mixedReport.Status != StorageStatusMeasured {
+		t.Fatalf("mixed status = %q, want %q (err=%s)", mixedReport.Status, StorageStatusMeasured, mixedReport.Error)
+	}
+	if _, ok := mixedReport.Sandboxes["sbx-xfs"]; !ok {
+		t.Errorf("mixed report missing XFS sandbox sbx-xfs")
+	}
+	if _, ok := mixedReport.Sandboxes["sbx-r2"]; !ok {
+		t.Errorf("mixed report missing Cubestor sandbox sbx-r2")
+	}
+	if _, ok := mixedReport.PauseImages["sbx-paused-r2"]; !ok {
+		t.Errorf("mixed report missing Cubestor pause image sbx-paused-r2")
+	}
+}

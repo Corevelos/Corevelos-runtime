@@ -20,14 +20,16 @@ import (
 // storage probe to report Status=StorageStatusBlind (honesty rule: never invent
 // zeros).
 type StorageProbeConfig struct {
-	Backend            string // "xfs", "jfs", "cubestor", etc.
-	ObjectsRoot        string // e.g. /data/cubelet/storage/xfs/objects/volumes
-	PauseSnapshotsRoot string // e.g. /data/cubelet/storage/xfs/pause-snapshots
-	SnapshotsRoot      string // e.g. /data/cubelet/storage/xfs/snapshots
-	CubestorLocalRoot  string // e.g. /data/cubelet/storage/cubestor/local
-	VolumeMountsRoot   string // e.g. /data/cube-shared/volume
-	HostDirMountsRoot  string // e.g. /data/cubelet/hostdir
-	TemplateExt4Root   string // e.g. /usr/local/services/cubetoolbox/cubebox_os_image
+	Backend              string // "xfs", "jfs", "cubestor", etc.
+	ObjectsRoot          string // e.g. /data/cubelet/storage/xfs/objects/volumes
+	PauseSnapshotsRoot   string // e.g. /data/cubelet/storage/xfs/pause-snapshots
+	SnapshotsRoot        string // e.g. /data/cubelet/storage/xfs/snapshots
+	CubestorLocalRoot    string // e.g. /data/cubelet/storage/cubestor/local
+	CubestorSharedRoot   string // e.g. /data/cubelet/storage/cubestor/share (JuiceFS / R2)
+	CubestorPackagesRoot string // e.g. /data/cubelet/storage/cubestor/packages
+	VolumeMountsRoot     string // e.g. /data/cube-shared/volume
+	HostDirMountsRoot    string // e.g. /data/cubelet/hostdir
+	TemplateExt4Root     string // e.g. /usr/local/services/cubetoolbox/cubebox_os_image
 }
 
 // DefaultStorageProbeConfig returns standard Cubelet storage layout defaults.
@@ -39,15 +41,18 @@ func DefaultStorageProbeConfig(workPath, backend string) StorageProbeConfig {
 		backend = "xfs"
 	}
 	backendRoot := filepath.Join(workPath, backend)
+	cubestorRoot := filepath.Join(workPath, "cubestor")
 	return StorageProbeConfig{
-		Backend:            backend,
-		ObjectsRoot:        filepath.Join(backendRoot, "objects", "volumes"),
-		PauseSnapshotsRoot: filepath.Join(backendRoot, "pause-snapshots"),
-		SnapshotsRoot:      filepath.Join(backendRoot, "snapshots"),
-		CubestorLocalRoot:  filepath.Join(workPath, "cubestor", "local"),
-		VolumeMountsRoot:   "/data/cube-shared/volume",
-		HostDirMountsRoot:  "/data/cubelet/hostdir",
-		TemplateExt4Root:   "/usr/local/services/cubetoolbox/cubebox_os_image",
+		Backend:              backend,
+		ObjectsRoot:          filepath.Join(backendRoot, "objects", "volumes"),
+		PauseSnapshotsRoot:   filepath.Join(backendRoot, "pause-snapshots"),
+		SnapshotsRoot:        filepath.Join(backendRoot, "snapshots"),
+		CubestorLocalRoot:    filepath.Join(cubestorRoot, "local"),
+		CubestorSharedRoot:   filepath.Join(cubestorRoot, "share"),
+		CubestorPackagesRoot: filepath.Join(cubestorRoot, "packages"),
+		VolumeMountsRoot:     "/data/cube-shared/volume",
+		HostDirMountsRoot:    "/data/cubelet/hostdir",
+		TemplateExt4Root:     "/usr/local/services/cubetoolbox/cubebox_os_image",
 	}
 }
 
@@ -56,62 +61,76 @@ func DefaultStorageProbeConfig(workPath, backend string) StorageProbeConfig {
 // pause images.
 func ScanNodeStorage(ctx context.Context, cfg StorageProbeConfig) NodeStorageMetrics {
 	report := NodeStorageMetrics{
-		Status:    StorageStatusMeasured,
-		Backend:   cfg.Backend,
-		Sandboxes: make(map[string]SandboxStorageUsage),
-		Snapshots: make(map[string]SnapshotStorageUsage),
+		Status:      StorageStatusMeasured,
+		Backend:     cfg.Backend,
+		Sandboxes:   make(map[string]SandboxStorageUsage),
+		Snapshots:   make(map[string]SnapshotStorageUsage),
 		PauseImages: make(map[string]PauseImageUsage),
-		Volumes:   make(map[string]VolumeStorageUsage),
-		Templates: make(map[string]TemplateStorageUsage),
+		Volumes:     make(map[string]VolumeStorageUsage),
+		Templates:   make(map[string]TemplateStorageUsage),
 	}
 
-	// 1. Discover pause-snapshot ownership first so internal pause images
+	// 1. Discover pause-snapshot ownership first across primary + Cubestor
+	// local packages + Cubestor shared R2/JuiceFS trees so internal pause images
 	// (tpl-snap-<hex>-*) are routed to PauseImages[sandboxID] and never
 	// misclassified as customer snapshots or folded into running Sandboxes.
-	pauseOwnerBySnapID := scanPauseSnapshotOwners(cfg.PauseSnapshotsRoot)
+	pauseRoots := []string{cfg.PauseSnapshotsRoot}
+	if cfg.CubestorPackagesRoot != "" {
+		pauseRoots = append(pauseRoots, filepath.Join(cfg.CubestorPackagesRoot, "pause-snapshots"))
+	}
+	if cfg.CubestorSharedRoot != "" {
+		pauseRoots = append(pauseRoots, filepath.Join(cfg.CubestorSharedRoot, "pause-snapshots"))
+	}
+	pauseOwnerBySnapID := scanPauseSnapshotOwnersMulti(pauseRoots...)
 
-	// 2. Discover customer snapshot modes (full vs fs-only) from catalog.json.
-	snapshotModeByID := scanSnapshotCatalogModes(cfg.SnapshotsRoot)
+	// 2. Discover customer snapshot modes (full vs fs-only) from catalog.json
+	// across primary + Cubestor local packages + Cubestor shared trees.
+	snapshotRoots := []string{cfg.SnapshotsRoot}
+	if cfg.CubestorPackagesRoot != "" {
+		snapshotRoots = append(snapshotRoots, filepath.Join(cfg.CubestorPackagesRoot, "snapshots"))
+	}
+	if cfg.CubestorSharedRoot != "" {
+		snapshotRoots = append(snapshotRoots, filepath.Join(cfg.CubestorSharedRoot, "snapshots"))
+	}
+	snapshotModeByID := scanSnapshotCatalogModesMulti(snapshotRoots...)
 
 	// 3. Scan primary CoW objects tree (XFS / JuiceFS).
 	objectsReadable := false
 	usedFIEMAP := false
 	usedStBlocks := false
+	var primaryErr error
 
 	if cfg.ObjectsRoot != "" {
 		if err := scanObjectsTree(ctx, cfg.ObjectsRoot, pauseOwnerBySnapID, snapshotModeByID, &report, &usedFIEMAP, &usedStBlocks); err != nil {
-			report.Status = StorageStatusBlind
-			report.Error = fmt.Sprintf("objects root unreadable: %v", err)
-			report.Sandboxes = nil
-			report.PauseImages = nil
-			report.Snapshots = nil
-			report.Templates = nil
+			primaryErr = err
 		} else {
 			objectsReadable = true
 		}
 	}
 
-	// 4. Scan Cubestor local overlay directory (if present) for cubestor backend.
-	if cfg.CubestorLocalRoot != "" && (cfg.Backend == "cubestor" || !objectsReadable) {
-		if err := scanCubestorLocal(ctx, cfg.CubestorLocalRoot, pauseOwnerBySnapID, snapshotModeByID, &report); err == nil {
-			if !objectsReadable {
-				report.Status = StorageStatusMeasured
-				report.Error = ""
-				if report.Sandboxes == nil {
-					report.Sandboxes = make(map[string]SandboxStorageUsage)
-				}
-				if report.PauseImages == nil {
-					report.PauseImages = make(map[string]PauseImageUsage)
-				}
-				if report.Snapshots == nil {
-					report.Snapshots = make(map[string]SnapshotStorageUsage)
-				}
-				if report.Templates == nil {
-					report.Templates = make(map[string]TemplateStorageUsage)
-				}
-			}
+	// 4. Always scan Cubestor overlay (local XFS + shared JuiceFS/R2) whenever
+	// configured and present, supporting both pure-Cubestor nodes and mixed
+	// XFS + Cubestor migration windows without double-counting local vs share.
+	if cfg.CubestorLocalRoot != "" || cfg.CubestorSharedRoot != "" {
+		if err := scanCubestorOverlay(ctx, cfg.CubestorLocalRoot, cfg.CubestorSharedRoot, pauseOwnerBySnapID, snapshotModeByID, &report, &usedFIEMAP, &usedStBlocks); err == nil {
 			objectsReadable = true
+			primaryErr = nil
+		} else if cfg.Backend == "cubestor" && !objectsReadable {
+			primaryErr = err
 		}
+	}
+
+	if !objectsReadable && (cfg.ObjectsRoot != "" || cfg.Backend == "cubestor") {
+		report.Status = StorageStatusBlind
+		if primaryErr != nil {
+			report.Error = fmt.Sprintf("objects root unreadable: %v", primaryErr)
+		} else {
+			report.Error = "no readable storage objects root"
+		}
+		report.Sandboxes = nil
+		report.PauseImages = nil
+		report.Snapshots = nil
+		report.Templates = nil
 	}
 
 	// 5. Scan persistent volume mount directories (deduplicated across shared
@@ -295,26 +314,127 @@ func scanObjectsTree(
 	return nil
 }
 
-func scanCubestorLocal(
+// scanCubestorOverlay measures Cubestor volumes across both local (hot XFS
+// overlay) and shared (JuiceFS / Cloudflare R2 baseline) directories.
+//
+// Because the same logical volume name (e.g. sb-<id>-rootfs-gen0 or
+// tpl-snap-<hex>-rootfs) can appear in both local and share simultaneously,
+// each filename is deduplicated via max(local, share) rather than summed:
+//   - Hot running VMs measure their active local writes without double-counting
+//     the shared baseline.
+//   - Paused VMs and snapshots whose local blocks were reclaimed after sync to
+//     R2 continue reporting their true physical bytes from the shared R2 layer.
+func scanCubestorOverlay(
 	ctx context.Context,
-	root string,
+	localRoot, sharedRoot string,
 	pauseOwnerBySnapID map[string]string,
 	snapshotModeByID map[string]string,
 	report *NodeStorageMetrics,
+	usedFIEMAP *bool,
+	usedStBlocks *bool,
 ) error {
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return err
+	localPaths := make(map[string]string)
+	sharedPaths := make(map[string]string)
+	names := make(map[string]struct{})
+	var lastErr error
+	readable := 0
+
+	if localRoot != "" {
+		entries, err := os.ReadDir(localRoot)
+		if err != nil {
+			lastErr = err
+		} else {
+			readable++
+			for _, entry := range entries {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if entry.IsDir() {
+					continue
+				}
+				name := entry.Name()
+				localPaths[name] = filepath.Join(localRoot, name)
+				names[name] = struct{}{}
+			}
+		}
 	}
-	var unusedFiemap, unusedBlocks bool
-	for _, entry := range entries {
+
+	if sharedRoot != "" {
+		entries, err := os.ReadDir(sharedRoot)
+		if err != nil {
+			if lastErr == nil {
+				lastErr = err
+			}
+		} else {
+			readable++
+			for _, entry := range entries {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if entry.IsDir() {
+					continue
+				}
+				name := entry.Name()
+				sharedPaths[name] = filepath.Join(sharedRoot, name)
+				names[name] = struct{}{}
+			}
+		}
+	}
+
+	if readable == 0 {
+		if lastErr != nil {
+			return lastErr
+		}
+		return fmt.Errorf("cubestor local and shared roots are not configured")
+	}
+
+	sortedNames := make([]string, 0, len(names))
+	for name := range names {
+		sortedNames = append(sortedNames, name)
+	}
+	sort.Strings(sortedNames)
+
+	for _, name := range sortedNames {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if entry.IsDir() {
+		if classifyObjectFile(name).kind == claimIgnore {
 			continue
 		}
-		applyObjectFile(filepath.Join(root, entry.Name()), entry.Name(), pauseOwnerBySnapID, snapshotModeByID, report, &unusedFiemap, &unusedBlocks)
+		var merged filePhysicalStats
+		var hasAny bool
+		if lp, ok := localPaths[name]; ok {
+			if st, err := statFilePhysical(lp); err == nil && st.AllocatedBytes > 0 {
+				merged = st
+				hasAny = true
+			}
+		}
+		if sp, ok := sharedPaths[name]; ok {
+			if st, err := statFilePhysical(sp); err == nil && st.AllocatedBytes > 0 {
+				if !hasAny {
+					merged = st
+					hasAny = true
+				} else {
+					if st.AllocatedBytes > merged.AllocatedBytes {
+						merged.AllocatedBytes = st.AllocatedBytes
+						merged.Method = st.Method
+					}
+					if st.ExclusiveBytes > merged.ExclusiveBytes {
+						merged.ExclusiveBytes = st.ExclusiveBytes
+					}
+					if st.SharedBytes > merged.SharedBytes {
+						merged.SharedBytes = st.SharedBytes
+					}
+					if st.ApparentBytes > merged.ApparentBytes {
+						merged.ApparentBytes = st.ApparentBytes
+					}
+				}
+			}
+		}
+		if !hasAny {
+			continue
+		}
+		applyObjectStats(name, merged, pauseOwnerBySnapID, snapshotModeByID, report, usedFIEMAP, usedStBlocks)
 	}
 	return nil
 }
@@ -327,13 +447,28 @@ func applyObjectFile(
 	usedFIEMAP *bool,
 	usedStBlocks *bool,
 ) {
-	claim := classifyObjectFile(fileName)
-	if claim.kind == claimIgnore {
+	if classifyObjectFile(fileName).kind == claimIgnore {
 		return
 	}
 	st, err := statFilePhysical(fullPath)
 	if err != nil || st.AllocatedBytes == 0 {
 		// Skip untouched zero-block sparse reflinks and transient disappearing files.
+		return
+	}
+	applyObjectStats(fileName, st, pauseOwnerBySnapID, snapshotModeByID, report, usedFIEMAP, usedStBlocks)
+}
+
+func applyObjectStats(
+	fileName string,
+	st filePhysicalStats,
+	pauseOwnerBySnapID map[string]string,
+	snapshotModeByID map[string]string,
+	report *NodeStorageMetrics,
+	usedFIEMAP *bool,
+	usedStBlocks *bool,
+) {
+	claim := classifyObjectFile(fileName)
+	if claim.kind == claimIgnore || st.AllocatedBytes == 0 {
 		return
 	}
 	if st.Method == ExclusiveMethodFIEMAP {
@@ -420,6 +555,30 @@ func applyObjectFile(
 		tpl.Basis = BasisMeasured
 		report.Templates[claim.resourceID] = tpl
 	}
+}
+
+func scanPauseSnapshotOwnersMulti(pauseRoots ...string) map[string]string {
+	owners := make(map[string]string)
+	for _, root := range pauseRoots {
+		for snapID, owner := range scanPauseSnapshotOwners(root) {
+			if _, exists := owners[snapID]; !exists {
+				owners[snapID] = owner
+			}
+		}
+	}
+	return owners
+}
+
+func scanSnapshotCatalogModesMulti(snapshotRoots ...string) map[string]string {
+	modes := make(map[string]string)
+	for _, root := range snapshotRoots {
+		for snapID, mode := range scanSnapshotCatalogModes(root) {
+			if _, exists := modes[snapID]; !exists {
+				modes[snapID] = mode
+			}
+		}
+	}
+	return modes
 }
 
 // scanPauseSnapshotOwners maps each pause snapshot ID (snap-<hex>) to the

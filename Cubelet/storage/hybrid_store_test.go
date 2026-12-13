@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -145,6 +146,33 @@ func newFakeCubestorStore(t *testing.T) (*HybridStore, *[]string) {
 				}
 			}
 			return []byte("cloned a -> b\n"), nil
+		case "resize":
+			var name string
+			var size uint64
+			for i := 1; i+1 < len(args); i++ {
+				switch args[i] {
+				case "--name":
+					name = args[i+1]
+				case "--size":
+					parsed, err := strconv.ParseUint(args[i+1], 10, 64)
+					if err != nil {
+						return nil, err
+					}
+					size = parsed
+				}
+			}
+			if name == "" || size == 0 {
+				return nil, fmt.Errorf("resize needs --name and --size")
+			}
+			for _, dir := range []string{localDir, sharedDir} {
+				p := filepath.Join(dir, name)
+				if _, err := os.Stat(p); err == nil {
+					if err := os.WriteFile(p, cubestorTestImageData(size), 0o600); err != nil {
+						return nil, err
+					}
+				}
+			}
+			return []byte("resized\n"), nil
 		case "info":
 			var dir, name string
 			sizeOnly := false
@@ -1560,104 +1588,130 @@ func TestCubestorPublishTargetsOnlySnapshotOwnedVolumes(t *testing.T) {
 	}
 }
 
-func TestCubestorCloseDetachesOnlyOwnedDevices(t *testing.T) {
+func TestCubestorClosePreservesAttachedDevices(t *testing.T) {
 	t.Parallel()
-	store, calls := newFakeCubestorStore(t)
-	store.readDevice = func(device string) (cubestorDeviceIdentity, error) {
-		for name, dev := range store.ownedDevice {
-			if dev == device {
-				return cubestorDeviceIdentity{PID: "100", Name: name, Socket: store.socketPath}, nil
-			}
-		}
-		return cubestorDeviceIdentity{}, os.ErrNotExist
+	var nilStore *HybridStore
+	if err := nilStore.Close(context.Background()); err != nil {
+		t.Fatalf("nil Close error=%v", err)
 	}
-	store.ownedDevice = map[string]string{"owned": "/dev/nbd7"}
+
+	store, calls := newFakeCubestorStore(t)
+	store.ownedDevice = map[string]string{
+		"tpl-a-memory":    "/dev/nvme0n1",
+		"sb-1-rootfs-gen": "/dev/nvme1n1",
+	}
+	store.unattached = map[string]bool{"sb-2-rootfs-gen": true}
+	store.bindings = map[string]cubestorDeviceIdentity{
+		"tpl-a-memory": {Name: "tpl-a-memory", Socket: store.socketPath},
+	}
 
 	if err := store.Close(context.Background()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("Close error=%v", err)
 	}
-	joined := strings.Join(*calls, "\n")
-	if strings.Contains(joined, "devices") {
-		t.Fatalf("Close enumerated foreign devices:\n%s", joined)
+	if len(*calls) != 0 {
+		t.Fatalf("Close must not detach or invoke cubestorcli while live sandboxes may still use devices:\n%s", strings.Join(*calls, "\n"))
 	}
-	if !strings.Contains(joined, "detach --device /dev/nbd7") {
-		t.Fatalf("owned device was not detached:\n%s", joined)
-	}
-	if strings.Contains(joined, "flush --device /dev/nbd7") {
-		t.Fatalf("Close must not issue a redundant flush before detach:\n%s", joined)
-	}
-	if len(store.ownedDevice) != 0 {
-		t.Fatalf("owned mappings remain after Close: %v", store.ownedDevice)
+	if len(store.ownedDevice) != 0 || len(store.unattached) != 0 || len(store.bindings) != 0 {
+		t.Fatalf("in-memory tracking not cleared after Close: owned=%v unattached=%v bindings=%v", store.ownedDevice, store.unattached, store.bindings)
 	}
 }
 
-func TestCubestorCloseContinuesAfterOneDetachFailure(t *testing.T) {
+func TestLocalClosePreservesCubestorDevicesAndClearsManager(t *testing.T) {
 	t.Parallel()
 	store, calls := newFakeCubestorStore(t)
-	store.readDevice = func(device string) (cubestorDeviceIdentity, error) {
-		for name, dev := range store.ownedDevice {
-			if dev == device {
-				return cubestorDeviceIdentity{PID: "100", Name: name, Socket: store.socketPath}, nil
-			}
-		}
-		return cubestorDeviceIdentity{}, os.ErrNotExist
-	}
-	store.ownedDevice = map[string]string{
-		"bad":  "/dev/nbd7",
-		"good": "/dev/nbd8",
-	}
-	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		*calls = append(*calls, cubestorTestCLI(args))
-		args = cubestorTestArgs(args)
-		if args[0] == "detach" && args[2] == "/dev/nbd7" {
-			return nil, errors.New("detach failed")
-		}
-		return []byte("ok\n"), nil
-	}
-
-	err := store.Close(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "detach failed") {
-		t.Fatalf("Close error=%v, want detach failure", err)
-	}
-	joined := strings.Join(*calls, "\n")
-	if !strings.Contains(joined, "detach --device /dev/nbd8") {
-		t.Fatalf("Close did not continue with healthy device:\n%s", joined)
-	}
-	if _, ok := store.ownedDevice["good"]; ok {
-		t.Fatalf("successfully closed device remained owned: %v", store.ownedDevice)
-	}
-	if _, ok := store.ownedDevice["bad"]; !ok {
-		t.Fatalf("failed device ownership was lost: %v", store.ownedDevice)
-	}
-}
-
-func TestLocalCloseClearsHybridManagerOnError(t *testing.T) {
-	t.Parallel()
-	store, _ := newFakeCubestorStore(t)
-	store.readDevice = func(device string) (cubestorDeviceIdentity, error) {
-		for name, dev := range store.ownedDevice {
-			if dev == device {
-				return cubestorDeviceIdentity{PID: "100", Name: name, Socket: store.socketPath}, nil
-			}
-		}
-		return cubestorDeviceIdentity{}, os.ErrNotExist
-	}
-	store.ownedDevice = map[string]string{"bad": "/dev/nbd7"}
-	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		args = cubestorTestArgs(args)
-		if args[0] == "detach" {
-			return nil, errors.New("detach failed")
-		}
-		return []byte("ok\n"), nil
-	}
+	store.ownedDevice = map[string]string{"sb-live-rootfs-gen0": "/dev/nvme1n1"}
 	l := &local{cubestorManager: store}
 
-	err := l.Close()
-	if err == nil || !strings.Contains(err.Error(), "detach failed") {
-		t.Fatalf("Close error=%v, want detach failure", err)
+	if err := l.Close(); err != nil {
+		t.Fatalf("local.Close error=%v", err)
 	}
 	if l.cubestorManager != nil {
 		t.Fatal("cubestor manager was not cleared")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("local.Close must not detach cubestor devices on Cubelet shutdown:\n%s", strings.Join(*calls, "\n"))
+	}
+}
+
+func TestCubestorRestartRediscoversSurvivingDevices(t *testing.T) {
+	t.Parallel()
+	storeBefore, callsBefore := newFakeCubestorStore(t)
+	storeBefore.ownedDevice = map[string]string{
+		"tpl-a-memory":        "/dev/nvme0n1",
+		"sb-live-rootfs-gen0": "/dev/nvme1n1",
+	}
+	if err := storeBefore.Close(context.Background()); err != nil {
+		t.Fatalf("Close error=%v", err)
+	}
+	if len(*callsBefore) != 0 {
+		t.Fatalf("Close unexpectedly invoked cubestorcli:\n%s", strings.Join(*callsBefore, "\n"))
+	}
+
+	// Simulate a restarted Cubelet with empty in-memory maps while the kernel
+	// NVMe devices from before the restart are still attached.
+	storeAfter, callsAfter := newFakeCubestorStore(t)
+	storeAfter.socketPath = "127.0.0.1:4420"
+	attached := map[string]string{
+		"tpl-a-memory":        "/dev/nvme0n1",
+		"sb-live-rootfs-gen0": "/dev/nvme1n1",
+	}
+	storeAfter.readDevice = func(device string) (cubestorDeviceIdentity, error) {
+		for name, dev := range attached {
+			if dev == device {
+				return cubestorDeviceIdentity{
+					Name:      name,
+					Socket:    storeAfter.socketPath,
+					SizeBytes: 1 << 30,
+				}, nil
+			}
+		}
+		return cubestorDeviceIdentity{}, os.ErrNotExist
+	}
+	storeAfter.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		*callsAfter = append(*callsAfter, cubestorTestCLI(args))
+		args = cubestorTestArgs(args)
+		switch args[0] {
+		case "devices":
+			var lines []string
+			for name, dev := range attached {
+				lines = append(lines, fmt.Sprintf("%s size 1073741824 plugin cubestor name %s", filepath.Base(dev), name))
+			}
+			return []byte(strings.Join(lines, "\n") + "\n"), nil
+		case "detach":
+			for name, dev := range attached {
+				if dev == args[2] {
+					delete(attached, name)
+				}
+			}
+			return []byte("ok\n"), nil
+		case "delete":
+			return []byte("ok\n"), nil
+		default:
+			t.Fatalf("unexpected cubestorcli command after restart: %v", args)
+			return nil, nil
+		}
+	}
+
+	gotMemDev, err := storeAfter.ResolveSnapshotMemory(context.Background(), "tpl-a-memory", cowKindSnapshot)
+	if err != nil {
+		t.Fatalf("ResolveSnapshotMemory after restart failed: %v", err)
+	}
+	if gotMemDev != "/dev/nvme0n1" {
+		t.Fatalf("ResolveSnapshotMemory=%q, want /dev/nvme0n1", gotMemDev)
+	}
+	if err := storeAfter.DeleteByKind(context.Background(), "sb-live-rootfs-gen0", cowKindSnapshot); err != nil {
+		t.Fatalf("DeleteByKind after restart failed: %v", err)
+	}
+
+	joined := strings.Join(*callsAfter, "\n")
+	if strings.Contains(joined, "attach ") {
+		t.Fatalf("restarted store must reuse existing attachment instead of re-attaching:\n%s", joined)
+	}
+	if !strings.Contains(joined, "detach --device /dev/nvme1n1") {
+		t.Fatalf("restarted store did not rediscover and detach surviving sandbox rootfs:\n%s", joined)
+	}
+	if _, stillAttached := attached["tpl-a-memory"]; !stillAttached {
+		t.Fatal("template memory device should remain attached after deleting one sandbox")
 	}
 }
 
@@ -2400,5 +2454,345 @@ func TestCubestorFindDeviceSingleflightIsolatesCallerCancel(t *testing.T) {
 	}
 	if got.dev != "/dev/nbd9" {
 		t.Fatalf("second caller device = %q, want /dev/nbd9", got.dev)
+	}
+}
+
+func TestCubestorRollbackDeriveNewGenResizesBeforeAttach(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	src := "tpl-src-rootfs"
+	for _, dir := range []string{store.localDir, store.sharedDir} {
+		if err := os.WriteFile(filepath.Join(dir, src), cubestorTestImageData(8192), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	vol, err := store.RollbackDeriveNewGen(context.Background(), "sb1", src, 0, 16384)
+	if err != nil {
+		t.Fatalf("RollbackDeriveNewGen failed: %v", err)
+	}
+	if vol.SizeBytes != 16384 {
+		t.Fatalf("vol.SizeBytes = %d, want 16384", vol.SizeBytes)
+	}
+	if !vol.Resized {
+		t.Fatalf("vol.Resized = false, want true")
+	}
+	if vol.FilePath != "/dev/nbd7" {
+		t.Fatalf("vol.FilePath = %q, want /dev/nbd7", vol.FilePath)
+	}
+
+	var resizeIdx, attachIdx = -1, -1
+	for i, c := range *calls {
+		if strings.Contains(c, "resize --name sb-sb1-rootfs-gen0 --size 16384") {
+			resizeIdx = i
+		}
+		if strings.Contains(c, "attach --name sb-sb1-rootfs-gen0") {
+			attachIdx = i
+		}
+	}
+	if resizeIdx < 0 || attachIdx < 0 || resizeIdx >= attachIdx {
+		t.Fatalf("expected resize before attach, got resizeIdx=%d attachIdx=%d calls=%v", resizeIdx, attachIdx, *calls)
+	}
+}
+
+func TestCubestorRollbackDeriveNewGenCleansUpOnResizeError(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	src := "tpl-src-rootfs"
+	for _, dir := range []string{store.localDir, store.sharedDir} {
+		if err := os.WriteFile(filepath.Join(dir, src), cubestorTestImageData(8192), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	origRun := store.run
+	store.run = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		trimmed := cubestorTestArgs(args)
+		if len(trimmed) > 0 && trimmed[0] == "resize" {
+			*calls = append(*calls, cubestorTestCLI(args))
+			return []byte("resize failed\n"), errors.New("exit status 1")
+		}
+		return origRun(ctx, bin, args...)
+	}
+
+	_, err := store.RollbackDeriveNewGen(context.Background(), "sb2", src, 0, 16384)
+	if err == nil || !strings.Contains(err.Error(), "resize cubestor volume") {
+		t.Fatalf("expected resize error, got %v", err)
+	}
+	deleted := false
+	for _, c := range *calls {
+		if strings.Contains(c, "delete") && strings.Contains(c, "sb-sb2-rootfs-gen0") {
+			deleted = true
+			break
+		}
+	}
+	if !deleted {
+		t.Fatalf("expected cleanup delete after resize error, calls=%v", *calls)
+	}
+}
+
+func TestCubestorCloneFailureCleansUpPartialDestination(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		localBody []byte
+	}{
+		{name: "zero-byte local placeholder", localBody: nil},
+		{name: "non-empty local copy", localBody: []byte("partial-local")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, calls := newFakeCubestorStore(t)
+			source, destination := "tpl-source-rootfs", "tpl-dest-rootfs"
+			cubestorTestImages(t, source, 8192, store.localDir, store.sharedDir)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			var deleteCtxErr error
+			store.run = func(runCtx context.Context, _ string, args ...string) ([]byte, error) {
+				*calls = append(*calls, cubestorTestCLI(args))
+				args = cubestorTestArgs(args)
+				switch args[0] {
+				case "clone":
+					if err := os.WriteFile(filepath.Join(store.localDir, destination), tc.localBody, 0o600); err != nil {
+						return nil, err
+					}
+					if err := os.WriteFile(filepath.Join(store.sharedDir, destination), []byte("partial"), 0o600); err != nil {
+						return nil, err
+					}
+					cancel()
+					return nil, context.DeadlineExceeded
+				case "delete":
+					deleteCtxErr = runCtx.Err()
+					_ = os.Remove(filepath.Join(store.localDir, destination))
+					_ = os.Remove(filepath.Join(store.sharedDir, destination))
+					return []byte("deleted\n"), nil
+				}
+				return []byte("ok\n"), nil
+			}
+
+			_, err := store.clone(ctx, source, destination, cowKindSnapshot)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("clone error = %v, want context.DeadlineExceeded", err)
+			}
+			if deleteCtxErr != nil {
+				t.Fatalf("cleanup delete ran with canceled ctx: %v", deleteCtxErr)
+			}
+			joined := strings.Join(*calls, "\n")
+			if !strings.Contains(joined, "delete --dir "+store.sharedDir+" --local-dir "+store.localDir+" --name "+destination) {
+				t.Fatalf("partial clone destination was not cleaned:\n%s", joined)
+			}
+			if strings.Contains(joined, "devices") || strings.Contains(joined, "detach") {
+				t.Fatalf("failed clone cleanup should not enumerate or detach devices:\n%s", joined)
+			}
+			for _, dir := range []string{store.localDir, store.sharedDir} {
+				if _, statErr := os.Stat(filepath.Join(dir, destination)); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("%s/%s still exists after clone failure cleanup: %v", dir, destination, statErr)
+				}
+			}
+		})
+	}
+}
+
+func TestCubestorCloneFailureJoinsCleanupError(t *testing.T) {
+	t.Parallel()
+	store, _ := newFakeCubestorStore(t)
+	source, destination := "tpl-source-rootfs", "tpl-dest-rootfs"
+	cubestorTestImages(t, source, 8192, store.localDir, store.sharedDir)
+
+	deleteErr := errors.New("delete permission denied")
+	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		args = cubestorTestArgs(args)
+		switch args[0] {
+		case "clone":
+			if err := os.WriteFile(filepath.Join(store.localDir, destination), []byte("partial"), 0o600); err != nil {
+				return nil, err
+			}
+			return nil, context.DeadlineExceeded
+		case "delete":
+			return []byte("cubestorcli: delete failed\n"), deleteErr
+		}
+		return []byte("ok\n"), nil
+	}
+
+	_, err := store.clone(context.Background(), source, destination, cowKindSnapshot)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("clone error = %v, want context.DeadlineExceeded", err)
+	}
+	if !errors.Is(err, deleteErr) {
+		t.Fatalf("clone error = %v, want joined delete error %v", err, deleteErr)
+	}
+}
+
+func TestCubestorCloneFailureSkipsDeleteWhenLocalNotCreated(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	source, destination := "tpl-source-rootfs", "tpl-remote-rootfs"
+	cubestorTestImages(t, source, 8192, store.localDir, store.sharedDir)
+	// Pre-existing shared volume created on another node (absent locally).
+	cubestorTestImages(t, destination, 8192, store.sharedDir)
+
+	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		*calls = append(*calls, cubestorTestCLI(args))
+		args = cubestorTestArgs(args)
+		if args[0] == "clone" {
+			return []byte("cubestorcli: source read failed\n"), errors.New("exit status 1")
+		}
+		return []byte("ok\n"), nil
+	}
+
+	_, err := store.clone(context.Background(), source, destination, cowKindSnapshot)
+	if err == nil {
+		t.Fatal("clone succeeded, want error")
+	}
+	joined := strings.Join(*calls, "\n")
+	if strings.Contains(joined, "delete ") {
+		t.Fatalf("unexpected delete when local destination was never created:\n%s", joined)
+	}
+	if _, statErr := os.Stat(filepath.Join(store.sharedDir, destination)); statErr != nil {
+		t.Fatalf("remote shared destination was disturbed: %v", statErr)
+	}
+}
+
+func TestCubestorClonePreCheckDeletesExistingLocalDestination(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		localBody []byte
+	}{
+		{name: "zero-byte stale placeholder", localBody: nil},
+		{name: "non-empty stale local file", localBody: []byte("stale-local")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, calls := newFakeCubestorStore(t)
+			source, destination := "tpl-source-rootfs", "tpl-retry-rootfs"
+			cubestorTestImages(t, source, 8192, store.localDir, store.sharedDir)
+
+			if err := os.WriteFile(filepath.Join(store.localDir, destination), tc.localBody, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(store.sharedDir, destination), []byte("partial"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			origRun := store.run
+			store.run = func(runCtx context.Context, bin string, args ...string) ([]byte, error) {
+				trimmed := cubestorTestArgs(args)
+				switch trimmed[0] {
+				case "delete":
+					*calls = append(*calls, cubestorTestCLI(args))
+					_ = os.Remove(filepath.Join(store.localDir, destination))
+					_ = os.Remove(filepath.Join(store.sharedDir, destination))
+					return []byte("deleted\n"), nil
+				case "clone":
+					for _, dir := range []string{store.localDir, store.sharedDir} {
+						if _, err := os.Stat(filepath.Join(dir, destination)); err == nil {
+							*calls = append(*calls, cubestorTestCLI(args))
+							return []byte(filepath.Join(dir, destination) + " already exists\n"), errors.New("exit status 1")
+						}
+					}
+				}
+				return origRun(runCtx, bin, args...)
+			}
+
+			vol, err := store.clone(context.Background(), source, destination, cowKindSnapshot)
+			if err != nil {
+				t.Fatalf("clone after stale local destination failed: %v", err)
+			}
+			if vol.SizeBytes != 8192 {
+				t.Fatalf("vol.SizeBytes = %d, want 8192", vol.SizeBytes)
+			}
+			deleteIdx, cloneIdx := -1, -1
+			for i, c := range *calls {
+				if strings.HasPrefix(c, "delete ") && deleteIdx == -1 {
+					deleteIdx = i
+				}
+				if strings.HasPrefix(c, "clone ") && cloneIdx == -1 {
+					cloneIdx = i
+				}
+			}
+			if deleteIdx == -1 || cloneIdx == -1 || deleteIdx > cloneIdx {
+				t.Fatalf("expected pre-clone delete before clone, got calls:\n%s", strings.Join(*calls, "\n"))
+			}
+			joined := strings.Join(*calls, "\n")
+			if strings.Contains(joined, "devices") || strings.Contains(joined, "detach") {
+				t.Fatalf("pre-clone delete should not enumerate or detach devices:\n%s", joined)
+			}
+		})
+	}
+}
+
+func TestCubestorClonePreCheckStopsWhenDeleteFails(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	source, destination := "tpl-source-rootfs", "tpl-busy-rootfs"
+	cubestorTestImages(t, source, 8192, store.localDir, store.sharedDir)
+	cubestorTestImages(t, destination, 8192, store.localDir, store.sharedDir)
+
+	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		*calls = append(*calls, cubestorTestCLI(args))
+		args = cubestorTestArgs(args)
+		if args[0] == "delete" {
+			return []byte(filepath.Join(store.localDir, destination) + " is in use\n"), errors.New("exit status 1")
+		}
+		return []byte("ok\n"), nil
+	}
+
+	_, err := store.clone(context.Background(), source, destination, cowKindSnapshot)
+	if err == nil || !strings.Contains(err.Error(), "is in use") {
+		t.Fatalf("clone error = %v, want delete in-use error", err)
+	}
+	for _, c := range *calls {
+		if strings.HasPrefix(c, "clone ") {
+			t.Fatalf("clone ran despite failed pre-clone delete:\n%s", strings.Join(*calls, "\n"))
+		}
+	}
+}
+
+func TestCubestorCloneAlreadyExistsFromSharedDoesNotDelete(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	source, destination := "tpl-source-rootfs", "tpl-remote-rootfs"
+	cubestorTestImages(t, source, 8192, store.localDir, store.sharedDir)
+	cubestorTestImages(t, destination, 8192, store.sharedDir)
+
+	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		*calls = append(*calls, cubestorTestCLI(args))
+		args = cubestorTestArgs(args)
+		if args[0] == "clone" {
+			return []byte(filepath.Join(store.sharedDir, destination) + " already exists\n"), errors.New("exit status 1")
+		}
+		return []byte("ok\n"), nil
+	}
+
+	_, err := store.clone(context.Background(), source, destination, cowKindSnapshot)
+	if !errors.Is(err, ErrCowObjectAlreadyExists) {
+		t.Fatalf("clone error = %v, want ErrCowObjectAlreadyExists", err)
+	}
+	if strings.Contains(strings.Join(*calls, "\n"), "delete ") {
+		t.Fatalf("unexpected delete on shared already exists:\n%s", strings.Join(*calls, "\n"))
+	}
+}
+
+func TestCubestorCloneFailureDoesNotDeleteSourceWhenSameName(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	source := "tpl-same-rootfs"
+	cubestorTestImages(t, source, 8192, store.localDir, store.sharedDir)
+
+	store.run = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		*calls = append(*calls, cubestorTestCLI(args))
+		args = cubestorTestArgs(args)
+		if args[0] == "clone" {
+			return []byte("cubestorcli: clone source and destination must be different names\n"), errors.New("exit status 1")
+		}
+		return []byte("ok\n"), nil
+	}
+
+	_, err := store.clone(context.Background(), source, source, cowKindSnapshot)
+	if err == nil {
+		t.Fatal("clone succeeded, want error")
+	}
+	if strings.Contains(strings.Join(*calls, "\n"), "delete ") {
+		t.Fatalf("source must not be deleted when source == destination:\n%s", strings.Join(*calls, "\n"))
 	}
 }

@@ -426,9 +426,28 @@ do_start() {
     export META_PASSWORD="${CUBE_CUBESTOR_META_PASSWORD}"
     meta_env_args+=(--env META_PASSWORD)
   fi
+  local r2_region="${CUBE_CUBESTOR_REGION:-}"
+  if [[ -z "${r2_region}" && "${CUBE_CUBESTOR_BUCKET:-}" =~ ^https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com/ ]]; then
+    r2_region="auto"
+  fi
+  if [[ -n "${r2_region}" ]]; then
+    export AWS_REGION="${r2_region}"
+    meta_env_args+=(--env AWS_REGION)
+  fi
+  # Cloudflare R2 S3 ListObjects is not required when metadata auto-backup is disabled;
+  # default to --backup-meta 0 for R2 endpoints unless the operator explicitly overrides it.
+  if [[ "${CUBE_CUBESTOR_BUCKET:-}" =~ ^https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com/ ]] && [[ " ${EXTRA_OPTS} " != *" --backup-meta"* ]]; then
+    EXTRA_OPTS+=" --backup-meta 0"
+  fi
+  # Avoid colliding with any host JuiceFS volume client listening on 127.0.0.1:9567
+  # when mounting with --network host (needed for loopback Postgres/Redis metadata).
+  if [[ " ${EXTRA_OPTS} " != *" --metrics"* ]]; then
+    EXTRA_OPTS+=" --metrics ${CUBE_CUBESTOR_METRICS_ADDR:-127.0.0.1:9568}"
+  fi
   log "mounting JuiceFS at ${MOUNT_PATH}"
   # shellcheck disable=SC2086 # READ_OPTS and EXTRA_OPTS are option lists.
   docker run --rm --name "${CONTAINER_NAME}" \
+    --network host \
     --device /dev/fuse \
     --cap-add SYS_ADMIN \
     "${meta_env_args[@]}" \
