@@ -450,6 +450,7 @@ do_start() {
     --network host \
     --device /dev/fuse \
     --cap-add SYS_ADMIN \
+    --security-opt apparmor=unconfined \
     "${meta_env_args[@]}" \
     --mount "type=bind,source=${MOUNT_PATH},target=${MOUNT_PATH},bind-propagation=rshared" \
     --mount "type=bind,source=${CACHE_DIR},target=${CACHE_DIR}" \
