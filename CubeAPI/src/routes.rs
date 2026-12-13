@@ -190,6 +190,7 @@ fn build_fork_routes(state: &AppState, auth_configured: bool) -> Router<AppState
 
 fn build_template_routes(state: &AppState, auth_configured: bool) -> Router<AppState> {
     let routes = Router::new()
+        .route("/sandboxes/:sandboxID/commit", post(templates::commit_sandbox))
         .route("/templates", get(templates::list_templates))
         .route("/templates", post(templates::create_template))
         .route("/templates/compat", get(templates::template_compat))
@@ -1902,6 +1903,66 @@ mod tests {
                 .status_code(),
             StatusCode::REQUEST_TIMEOUT
         );
+        master.abort();
+    }
+
+    #[tokio::test]
+    async fn commit_sandbox_route_requires_auth_and_returns_202() {
+        use axum::http::{header::AUTHORIZATION, HeaderValue};
+        async fn commit_handler(Json(req): Json<Value>) -> Json<Value> {
+            let sid = req["sandbox_id"].as_str().unwrap_or_default();
+            if sid == "sb-missing" {
+                return Json(serde_json::json!({
+                    "requestID": req["requestID"],
+                    "ret": { "ret_code": 130404, "ret_msg": "sandbox not found" }
+                }));
+            }
+            Json(serde_json::json!({
+                "requestID": req["requestID"],
+                "ret": { "ret_code": 200, "ret_msg": "success" },
+                "template_id": "tpl-route-123",
+                "build_id": "job-route-456"
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let master = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/cube/sandbox/commit", post(commit_handler)),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut config = ServerConfig::default();
+        config.cubemaster_url = format!("http://{address}");
+        config.cube_api_key = Some("fixture-key".to_string());
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).unwrap();
+
+        server
+            .post("/sandboxes/sb-ok/commit")
+            .await
+            .assert_status_unauthorized();
+
+        let auth = HeaderValue::from_static("Bearer fixture-key");
+        let accepted = server
+            .post("/sandboxes/sb-ok/commit")
+            .add_header(AUTHORIZATION, auth.clone())
+            .await;
+        assert_eq!(accepted.status_code(), StatusCode::ACCEPTED);
+        let body: Value = accepted.json();
+        assert_eq!(body["templateID"], "tpl-route-123");
+        assert_eq!(body["jobID"], "job-route-456");
+
+        let missing = server
+            .post("/sandboxes/sb-missing/commit")
+            .add_header(AUTHORIZATION, auth)
+            .await;
+        assert_eq!(missing.status_code(), StatusCode::NOT_FOUND);
+
         master.abort();
     }
 }

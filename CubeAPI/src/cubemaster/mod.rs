@@ -469,6 +469,25 @@ impl CubeMasterClient {
         parse_response(resp).await
     }
 
+    /// POST /cube/sandbox/commit — commit a running sandbox into a template.
+    pub async fn commit_sandbox(
+        &self,
+        req: &CommitSandboxRequest,
+    ) -> Result<CommitSandboxResponse, CubeMasterError> {
+        let url = format!("{}/cube/sandbox/commit", self.base_url);
+        let mut headers = reqwest::header::HeaderMap::new();
+        crate::telemetry::inject(&mut headers);
+        let resp = self
+            .inner
+            .post(&url)
+            .headers(headers)
+            .json(req)
+            .send()
+            .await
+            .map_err(CubeMasterError::Http)?;
+        parse_response(resp).await
+    }
+
     /// POST /cube/template/redo — rebuild an existing template.
     pub async fn redo_template(
         &self,
@@ -2633,6 +2652,27 @@ pub struct CreateTemplateCubeNetworkConfig {
     pub allow_out: Vec<String>,
     #[serde(rename = "denyOut", skip_serializing_if = "Vec::is_empty")]
     pub deny_out: Vec<String>,
+}
+
+/// Body for POST /cube/sandbox/commit (commit running sandbox → template).
+#[derive(Debug, Serialize)]
+pub struct CommitSandboxRequest {
+    #[serde(rename = "requestID")]
+    pub request_id: String,
+    pub sandbox_id: String,
+}
+
+/// Envelope returned by POST /cube/sandbox/commit.
+#[derive(Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct CommitSandboxResponse {
+    #[serde(rename = "RequestID", alias = "requestID", default)]
+    pub request_id: String,
+    pub ret: RetCode,
+    #[serde(default)]
+    pub template_id: String,
+    #[serde(default)]
+    pub build_id: String,
 }
 
 /// Body for POST /cube/template/redo (rebuild).

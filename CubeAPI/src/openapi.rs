@@ -65,6 +65,7 @@ impl Modify for SecurityAddon {
         handlers::templates::get_template,
         handlers::templates::get_template_by_alias,
         handlers::templates::create_template,
+        handlers::templates::commit_sandbox,
         handlers::templates::rebuild_template,
         handlers::templates::update_template,
         handlers::templates::set_template_alias,

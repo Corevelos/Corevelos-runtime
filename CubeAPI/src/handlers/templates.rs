@@ -163,6 +163,30 @@ pub async fn create_template(
     Ok((StatusCode::ACCEPTED, headers, Json(job)))
 }
 
+// ─── POST /sandboxes/:sandboxID/commit ────────────────────────────────────────
+
+#[utoipa::path(
+    post,
+    path = "/sandboxes/{sandboxID}/commit",
+    params(
+        ("sandboxID" = String, Path, description = "Running sandbox identifier to capture into a template")
+    ),
+    responses(
+        (status = 202, description = "Sandbox commit job accepted", body = TemplateBuildJob),
+        (status = 400, description = "Invalid sandbox identifier or request", body = ApiError),
+        (status = 404, description = "Sandbox not found", body = ApiError),
+        (status = 409, description = "Sandbox cannot be committed in its current state", body = ApiError),
+        (status = 500, description = "Unexpected backend error", body = ApiError)
+    )
+)]
+pub async fn commit_sandbox(
+    State(state): State<AppState>,
+    Path(sandbox_id): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    let job = state.services.templates.commit_sandbox(&sandbox_id).await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
 // ─── POST /templates/:templateID (rebuild) ────────────────────────────────────
 
 #[utoipa::path(

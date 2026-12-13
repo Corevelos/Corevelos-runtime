@@ -7,11 +7,11 @@ use uuid::Uuid;
 use super::validate_network_targets;
 use crate::{
     cubemaster::{
-        CreateTemplateContainerOverrides, CreateTemplateCubeNetworkConfig, CreateTemplateEnv,
-        CreateTemplateFromImageReq, CreateTemplateResources, CubeMasterClient, CubeMasterError,
-        CubeQosConfig, DnsConfig, HttpGetAction, Probe, ProbeHandler, RedoTemplateReq,
-        TemplateCompatAdoptRequest, TemplateDeleteRequest, TemplateInt64Value, TemplateJob,
-        TemplateJobResponse, TemplateLifecycleCommands, TemplateSecurityContext,
+        CommitSandboxRequest, CreateTemplateContainerOverrides, CreateTemplateCubeNetworkConfig,
+        CreateTemplateEnv, CreateTemplateFromImageReq, CreateTemplateResources, CubeMasterClient,
+        CubeMasterError, CubeQosConfig, DnsConfig, HttpGetAction, Probe, ProbeHandler,
+        RedoTemplateReq, TemplateCompatAdoptRequest, TemplateDeleteRequest, TemplateInt64Value,
+        TemplateJob, TemplateJobResponse, TemplateLifecycleCommands, TemplateSecurityContext,
     },
     error::{AppError, AppResult},
     models::{
@@ -178,6 +178,43 @@ impl TemplateService {
             .map_err(map_err)?;
 
         Ok(to_job(resp))
+    }
+
+    pub async fn commit_sandbox(&self, sandbox_id: &str) -> AppResult<TemplateBuildJob> {
+        let sandbox_id = sandbox_id.trim();
+        if sandbox_id.is_empty()
+            || !sandbox_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(AppError::BadRequest("invalid sandboxID".to_string()));
+        }
+
+        let req = CommitSandboxRequest {
+            request_id: new_request_id(),
+            sandbox_id: sandbox_id.to_string(),
+        };
+
+        let resp = self
+            .cubemaster
+            .commit_sandbox(&req)
+            .await
+            .map_err(map_err)?;
+
+        if resp.template_id.is_empty() || resp.build_id.is_empty() {
+            return Err(AppError::Internal(anyhow::anyhow!(
+                "CubeMaster commit response missing template_id or build_id"
+            )));
+        }
+
+        Ok(TemplateBuildJob {
+            job_id: resp.build_id,
+            template_id: resp.template_id,
+            status: "PENDING".to_string(),
+            phase: "SNAPSHOTTING".to_string(),
+            progress: 0,
+            error_message: String::new(),
+        })
     }
 
     pub async fn rebuild_template(
@@ -1542,5 +1579,95 @@ mod tests {
         // None maps to an empty string so CubeMaster's clear path is
         // exercised (display_name = '' → alias_key = NULL).
         assert_eq!(body["alias"], "");
+    }
+
+    #[tokio::test]
+    async fn commit_sandbox_forwards_request_and_returns_build_job() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use serde_json::Value;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Capture {
+            body: Arc<Mutex<Option<Value>>>,
+        }
+
+        async fn commit_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            *capture.body.lock().await = Some(body);
+            Json(serde_json::json!({
+                "requestID": "req-commit-1",
+                "ret": { "ret_code": 200, "ret_msg": "success" },
+                "template_id": "tpl-committed123",
+                "build_id": "job-commit-456"
+            }))
+        }
+
+        let capture = Capture::default();
+        let cubemaster_url = spawn_server(
+            Router::new()
+                .route("/cube/sandbox/commit", post(commit_handler))
+                .with_state(capture.clone()),
+        )
+        .await;
+
+        let service = TemplateService::new(
+            CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
+            "cubebox".to_string(),
+        );
+
+        let job = service
+            .commit_sandbox("sb-build-1")
+            .await
+            .expect("commit_sandbox should succeed");
+
+        assert_eq!(job.template_id, "tpl-committed123");
+        assert_eq!(job.job_id, "job-commit-456");
+        assert_eq!(job.status, "PENDING");
+        assert_eq!(job.phase, "SNAPSHOTTING");
+        assert_eq!(job.progress, 0);
+
+        let body = capture
+            .body
+            .lock()
+            .await
+            .clone()
+            .expect("commit request body should be captured");
+        assert_eq!(body["sandbox_id"], "sb-build-1");
+        assert!(body["requestID"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn commit_sandbox_rejects_invalid_id_and_maps_not_found() {
+        use axum::{routing::post, Json, Router};
+        use serde_json::Value;
+
+        async fn not_found_handler(Json(_body): Json<Value>) -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-missing",
+                "ret": { "ret_code": 130404, "ret_msg": "sandbox not found" }
+            }))
+        }
+
+        let cubemaster_url = spawn_server(
+            Router::new().route("/cube/sandbox/commit", post(not_found_handler)),
+        )
+        .await;
+
+        let service = TemplateService::new(
+            CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
+            "cubebox".to_string(),
+        );
+
+        let bad = service.commit_sandbox("../bad").await.unwrap_err();
+        assert!(matches!(bad, AppError::BadRequest(_)));
+
+        let missing = service.commit_sandbox("sb-missing").await.unwrap_err();
+        assert!(matches!(missing, AppError::NotFound(_)));
     }
 }
