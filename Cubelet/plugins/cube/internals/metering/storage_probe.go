@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // StorageProbeConfig defines the node-local filesystem roots scanned for
@@ -394,7 +395,58 @@ func scanCubestorOverlay(
 	}
 	sort.Strings(sortedNames)
 
-	for _, name := range sortedNames {
+	// Stat shared (JuiceFS / R2) entries concurrently with a bounded worker pool
+	// so cross-region FUSE metadata latency does not serialize across 100+ files,
+	// while keeping the final merge strictly deterministic in sortedNames order.
+	type sharedStatJob struct {
+		idx  int
+		path string
+	}
+	sharedStats := make([]filePhysicalStats, len(sortedNames))
+	sharedHas := make([]bool, len(sortedNames))
+	if len(sharedPaths) > 0 {
+		jobs := make(chan sharedStatJob, len(sortedNames))
+		jobCount := 0
+		for i, name := range sortedNames {
+			if classifyObjectFile(name).kind == claimIgnore {
+				continue
+			}
+			if sp, ok := sharedPaths[name]; ok {
+				jobs <- sharedStatJob{idx: i, path: sp}
+				jobCount++
+			}
+		}
+		close(jobs)
+		if jobCount > 0 {
+			const maxSharedStatWorkers = 16
+			workers := maxSharedStatWorkers
+			if jobCount < workers {
+				workers = jobCount
+			}
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for job := range jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						if st, err := statFilePhysical(job.path); err == nil && st.AllocatedBytes > 0 {
+							sharedStats[job.idx] = st
+							sharedHas[job.idx] = true
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+	}
+
+	for i, name := range sortedNames {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -409,25 +461,24 @@ func scanCubestorOverlay(
 				hasAny = true
 			}
 		}
-		if sp, ok := sharedPaths[name]; ok {
-			if st, err := statFilePhysical(sp); err == nil && st.AllocatedBytes > 0 {
-				if !hasAny {
-					merged = st
-					hasAny = true
-				} else {
-					if st.AllocatedBytes > merged.AllocatedBytes {
-						merged.AllocatedBytes = st.AllocatedBytes
-						merged.Method = st.Method
-					}
-					if st.ExclusiveBytes > merged.ExclusiveBytes {
-						merged.ExclusiveBytes = st.ExclusiveBytes
-					}
-					if st.SharedBytes > merged.SharedBytes {
-						merged.SharedBytes = st.SharedBytes
-					}
-					if st.ApparentBytes > merged.ApparentBytes {
-						merged.ApparentBytes = st.ApparentBytes
-					}
+		if sharedHas[i] {
+			st := sharedStats[i]
+			if !hasAny {
+				merged = st
+				hasAny = true
+			} else {
+				if st.AllocatedBytes > merged.AllocatedBytes {
+					merged.AllocatedBytes = st.AllocatedBytes
+					merged.Method = st.Method
+				}
+				if st.ExclusiveBytes > merged.ExclusiveBytes {
+					merged.ExclusiveBytes = st.ExclusiveBytes
+				}
+				if st.SharedBytes > merged.SharedBytes {
+					merged.SharedBytes = st.SharedBytes
+				}
+				if st.ApparentBytes > merged.ApparentBytes {
+					merged.ApparentBytes = st.ApparentBytes
 				}
 			}
 		}

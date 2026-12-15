@@ -144,6 +144,7 @@ func (a *App) startMetering(ctx context.Context, _ *config.Config) {
 
 	nodePort := parseEnvInt("CUBE_METERING_NODE_PORT", 9998)
 	nodeToken := strings.TrimSpace(os.Getenv("CUBELET_METERING_TOKEN"))
+	nodeFetchTimeout := parseEnvDuration("CUBE_METERING_NODE_FETCH_TIMEOUT", 10*time.Second)
 	collectInterval := parseEnvDuration("CUBE_METERING_COLLECT_INTERVAL", 15*time.Second)
 	enforceInterval := parseEnvDuration("CUBE_METERING_ENFORCE_INTERVAL", 5*time.Second)
 	webhookInterval := parseEnvDuration("CUBE_METERING_WEBHOOK_INTERVAL", 2*time.Second)
@@ -154,6 +155,7 @@ func (a *App) startMetering(ctx context.Context, _ *config.Config) {
 		MetaSync:            lifecyclePauseLockSync{},
 		NodeMeteringPort:    nodePort,
 		NodeMeteringToken:   nodeToken,
+		NodeFetchTimeout:    nodeFetchTimeout,
 		CollectionInterval:  collectInterval,
 		EnforcementInterval: enforceInterval,
 		WebhookPushInterval: webhookInterval,

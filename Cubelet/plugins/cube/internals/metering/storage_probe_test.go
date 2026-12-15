@@ -5,6 +5,7 @@ package metering
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -319,5 +320,52 @@ func TestScanNodeStorage_CubestorOverlayAndMixedRolloutNoDoubleCount(t *testing.
 	}
 	if _, ok := mixedReport.PauseImages["sbx-paused-r2"]; !ok {
 		t.Errorf("mixed report missing Cubestor pause image sbx-paused-r2")
+	}
+}
+
+func TestScanNodeStorage_ParallelCubestorSharedOverlayDeterministic(t *testing.T) {
+	tmp := t.TempDir()
+	cubestorLocal := filepath.Join(tmp, "cubestor", "local")
+	cubestorShared := filepath.Join(tmp, "cubestor", "share")
+
+	const count = 32
+	for i := 0; i < count; i++ {
+		tplName := fmt.Sprintf("tpl-parallel%02d-rootfs", i)
+		writeSizedFile(t, filepath.Join(cubestorShared, tplName), 16*1024)
+		sbName := fmt.Sprintf("sb-psbx%02d-rootfs-gen0", i)
+		writeSizedFile(t, filepath.Join(cubestorShared, sbName), 32*1024)
+		if i%4 == 0 {
+			// Local hot layer larger than shared layer: must pick max without double counting.
+			writeSizedFile(t, filepath.Join(cubestorLocal, sbName), 64*1024)
+		}
+	}
+
+	report := ScanNodeStorage(context.Background(), StorageProbeConfig{
+		Backend:            "cubestor",
+		CubestorLocalRoot:  cubestorLocal,
+		CubestorSharedRoot: cubestorShared,
+	})
+	if report.Status != StorageStatusMeasured {
+		t.Fatalf("status = %q, want %q (err=%s)", report.Status, StorageStatusMeasured, report.Error)
+	}
+	if len(report.Templates) != count {
+		t.Fatalf("templates count = %d, want %d", len(report.Templates), count)
+	}
+	if len(report.Sandboxes) != count {
+		t.Fatalf("sandboxes count = %d, want %d", len(report.Sandboxes), count)
+	}
+	for i := 0; i < count; i++ {
+		sbID := fmt.Sprintf("psbx%02d", i)
+		sb, ok := report.Sandboxes[sbID]
+		if !ok {
+			t.Fatalf("missing sandbox %s", sbID)
+		}
+		wantMin := uint64(32 * 1024)
+		if i%4 == 0 {
+			wantMin = 64 * 1024
+		}
+		if sb.EphemeralRootfsBytes < wantMin {
+			t.Errorf("sandbox %s bytes = %d, want >= %d", sbID, sb.EphemeralRootfsBytes, wantMin)
+		}
 	}
 }

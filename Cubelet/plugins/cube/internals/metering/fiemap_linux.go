@@ -7,6 +7,7 @@ package metering
 
 import (
 	"os"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -15,6 +16,13 @@ const (
 	// Linux FS_IOC_FIEMAP ioctl command: _IOWR('f', 11, struct fiemap)
 	fsIOCFiemap = 0xC020660B
 
+	// Linux filesystem magic numbers known not to support FS_IOC_FIEMAP.
+	// Skipping open()+FS_IOC_FIEMAP(FIEMAP_FLAG_SYNC)+close() on FUSE/NFS mounts
+	// avoids hundreds of wasted WAN FUSE FSYNC round-trips (e.g. JuiceFS over
+	// WireGuard) while keeping full FIEMAP accuracy on local XFS/ext4/btrfs.
+	fuseSuperMagic uint64 = 0x65735546 // FUSE_SUPER_MAGIC
+	nfsSuperMagic  uint64 = 0x6969     // NFS_SUPER_MAGIC
+
 	fiemapFlagSync         = 0x00000001
 	fiemapExtentLast       = 0x00000001
 	fiemapExtentDelalloc   = 0x00000004
@@ -22,6 +30,11 @@ const (
 	fiemapExtentShared     = 0x00002000
 	fiemapBatchExtentCount = 64
 )
+
+// fiemapSupportByDev caches per-filesystem-device FIEMAP support (`st.Dev` -> bool)
+// so non-FIEMAP mounts (such as FUSE/JuiceFS) never incur repeated open/ioctl/close
+// syscalls on every 15s metering sweep.
+var fiemapSupportByDev sync.Map
 
 type fiemapHeader struct {
 	Start         uint64
@@ -57,6 +70,21 @@ type filePhysicalStats struct {
 	Method         string // ExclusiveMethodFIEMAP or ExclusiveMethodStBlocks
 }
 
+func deviceSupportsFIEMAP(dev uint64, path string) bool {
+	if v, ok := fiemapSupportByDev.Load(dev); ok {
+		return v.(bool)
+	}
+	var sfs syscall.Statfs_t
+	if err := syscall.Statfs(path, &sfs); err == nil {
+		switch uint64(sfs.Type) {
+		case fuseSuperMagic, nfsSuperMagic:
+			fiemapSupportByDev.Store(dev, false)
+			return false
+		}
+	}
+	return true
+}
+
 func statFilePhysical(path string) (filePhysicalStats, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -66,8 +94,14 @@ func statFilePhysical(path string) (filePhysicalStats, error) {
 		return filePhysicalStats{}, nil
 	}
 	var allocated uint64
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Blocks > 0 {
-		allocated = uint64(st.Blocks) * 512
+	var dev uint64
+	var hasDev bool
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		dev = uint64(st.Dev)
+		hasDev = true
+		if st.Blocks > 0 {
+			allocated = uint64(st.Blocks) * 512
+		}
 	}
 	apparent := uint64(0)
 	if info.Size() > 0 {
@@ -83,23 +117,27 @@ func statFilePhysical(path string) (filePhysicalStats, error) {
 	if allocated == 0 {
 		return res, nil
 	}
-	if excl, shared, ok := queryFileExtentsFIEMAP(path, apparent); ok {
-		res.ExclusiveBytes = excl
-		res.SharedBytes = shared
-		res.Method = ExclusiveMethodFIEMAP
+	if !hasDev || deviceSupportsFIEMAP(dev, path) {
+		if excl, shared, unsupported, ok := queryFileExtentsFIEMAP(path, apparent); ok {
+			res.ExclusiveBytes = excl
+			res.SharedBytes = shared
+			res.Method = ExclusiveMethodFIEMAP
+		} else if unsupported && hasDev {
+			fiemapSupportByDev.Store(dev, false)
+		}
 	}
 	return res, nil
 }
 
-func queryFileExtentsFIEMAP(path string, fileLen uint64) (exclusiveBytes, sharedBytes uint64, ok bool) {
+func queryFileExtentsFIEMAP(path string, fileLen uint64) (exclusiveBytes, sharedBytes uint64, unsupported bool, ok bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	defer f.Close()
 
 	if fileLen == 0 {
-		return 0, 0, true
+		return 0, 0, false, true
 	}
 
 	var start uint64
@@ -117,7 +155,8 @@ func queryFileExtentsFIEMAP(path string, fileLen uint64) (exclusiveBytes, shared
 			uintptr(unsafe.Pointer(&req)),
 		)
 		if errno != 0 {
-			return 0, 0, false
+			isUnsupported := errno == syscall.EOPNOTSUPP || errno == syscall.ENOTTY || errno == syscall.ENOSYS
+			return 0, 0, isUnsupported, false
 		}
 		if req.Header.MappedExtents == 0 {
 			break
@@ -146,5 +185,5 @@ func queryFileExtentsFIEMAP(path string, fileLen uint64) (exclusiveBytes, shared
 		}
 		start = lastEnd
 	}
-	return exclusiveBytes, sharedBytes, true
+	return exclusiveBytes, sharedBytes, false, true
 }
