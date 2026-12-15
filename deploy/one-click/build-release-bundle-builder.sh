@@ -465,7 +465,11 @@ echo "[one-click] building one-click components in parallel tracks" >&2
 # Queue order matters under a low concurrency cap: front-load the slowest,
 # LTO-heavy tracks (cube-api fat-LTO, shim, cube-agent) so they start first and
 # overlap the lighter Go tracks instead of tailing the build.
-queue_track s3lvol     track_s3lvol
+if [[ "${ONE_CLICK_SKIP_S3LVOL:-0}" != "1" ]]; then
+  queue_track s3lvol     track_s3lvol
+else
+  echo "[one-click] skipping s3lvol track (ONE_CLICK_SKIP_S3LVOL=1)" >&2
+fi
 queue_track cube-api   track_cube_api
 queue_track shim       track_shim
 queue_track cubestor   track_cubestor
@@ -515,9 +519,13 @@ do
 done
 
 # CubeS3lvol produces a release *directory* (bin/ + scripts/ + VERSION)
-# rather than a single binary, so verify it separately.
-ensure_dir "${PREBUILT_DIR}/s3lvol"
-ensure_file "${PREBUILT_DIR}/s3lvol/bin/s3lvol_tgt"
+# rather than a single binary, so verify it separately unless skipped.
+S3LVOL_PREBUILT_ARG=""
+if [[ "${ONE_CLICK_SKIP_S3LVOL:-0}" != "1" ]]; then
+  ensure_dir "${PREBUILT_DIR}/s3lvol"
+  ensure_file "${PREBUILT_DIR}/s3lvol/bin/s3lvol_tgt"
+  S3LVOL_PREBUILT_ARG="${PREBUILT_DIR}/s3lvol"
+fi
 
 log "packaging one-click release bundle on host with prebuilt artifacts"
 ONE_CLICK_CUBEMASTER_BIN="${PREBUILT_DIR}/cubemaster" \
@@ -535,6 +543,6 @@ ONE_CLICK_CUBE_INIT_BIN="${PREBUILT_DIR}/cube-init" \
 ONE_CLICK_CUBESHIM_BIN="${PREBUILT_DIR}/containerd-shim-cube-rs" \
 ONE_CLICK_CUBE_RUNTIME_BIN="${PREBUILT_DIR}/cube-runtime" \
 ONE_CLICK_VOLUME_S3_BIN="${PREBUILT_DIR}/cube-volume-s3" \
-ONE_CLICK_S3LVOL_DIR="${PREBUILT_DIR}/s3lvol" \
+ONE_CLICK_S3LVOL_DIR="${S3LVOL_PREBUILT_ARG}" \
 ONE_CLICK_CUBESTORCLI_BIN="${PREBUILT_DIR}/cubestorcli" \
   "${SCRIPT_DIR}/build-release-bundle.sh" "$@"

@@ -28,6 +28,19 @@ on:
         required: false
         type: boolean
         default: false
+      components:
+        description: 'Build scope: full release bundle + images, or fast go-core (cubelet + cubemaster) binaries'
+        required: false
+        type: choice
+        default: 'full'
+        options:
+          - 'full'
+          - 'go-core'
+      skip_s3lvol:
+        description: 'Skip optional SPDK s3lvol target (Corevelos uses Cubestor/JuiceFS)'
+        required: false
+        type: boolean
+        default: true
   push:
     tags:
       - 'corevelos-v*'
@@ -92,6 +105,7 @@ jobs:
   build_docker_images:
     name: Build & push ${{ matrix.component }} image
     needs: prepare
+    if: ${{ (github.event.inputs.components || 'full') == 'full' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -163,6 +177,7 @@ jobs:
   build_one_click_amd64:
     name: Build one-click release bundle (amd64)
     needs: prepare
+    if: ${{ (github.event.inputs.components || 'full') == 'full' }}
     runs-on: ubuntu-latest
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -269,6 +284,7 @@ jobs:
         run: |
           set -euo pipefail
           CUBE_BUILD_TIME="$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+          ONE_CLICK_SKIP_S3LVOL="${{ inputs.skip_s3lvol == false && '0' || '1' }}" \
             ./deploy/one-click/build-release-bundle-builder.sh
           make builder-run \
             BUILDER_IMAGE="${BUILDER_IMAGE}" \
@@ -287,9 +303,71 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build_go_core_amd64:
+    name: Build & test cubelet + cubemaster (amd64)
+    needs: prepare
+    if: ${{ github.event.inputs.components == 'go-core' }}
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      CUBE_VERSION: ${{ needs.prepare.outputs.version }}
+      CUBE_COMMIT: ${{ github.sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull upstream builder image
+        run: docker pull "${BUILDER_IMAGE}"
+
+      - name: Build and verify cubelet + cubemaster in builder
+        run: |
+          set -euo pipefail
+          BUILD_TIME="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          CM_LDFLAGS="-s -w -X 'github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/version.Version=${CUBE_VERSION}' -X 'github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/version.Commit=${CUBE_COMMIT}' -X 'github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/version.BuildTime=${BUILD_TIME}'"
+          CL_LDFLAGS="-s -w -X 'github.com/tencentcloud/CubeSandbox/Cubelet/pkg/version.Version=${CUBE_VERSION}' -X 'github.com/tencentcloud/CubeSandbox/Cubelet/pkg/version.Commit=${CUBE_COMMIT}' -X 'github.com/tencentcloud/CubeSandbox/Cubelet/pkg/version.BuildTime=${BUILD_TIME}'"
+          cat > /tmp/build-go-core.sh <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd /workspace/CubeNet/cubevs && make gen && go test -count=1 -run '^TestCorevelos' ./...
+          cd /workspace/CubeMaster && go test -short -count=1 -gcflags=all=-l ./pkg/metering ./pkg/service/sandbox
+          cd /workspace/Cubelet && go test -count=1 ./plugins/cube/internals/metering ./plugins/cube/internals/resourcemetrics
+          cd /workspace && IN_CUBE_SANDBOX_BUILDER=1 make cubecow-sdk
+          mkdir -p /workspace/_output/go-core
+          cd /workspace/CubeMaster && go mod download && go build -ldflags "${CM_LDFLAGS}" -o /workspace/_output/go-core/cubemaster ./cmd/cubemaster
+          cd /workspace/Cubelet && go mod download && make proto && go build -ldflags "${CL_LDFLAGS}" -o /workspace/_output/go-core/cubelet ./cmd/cubelet
+          bash /workspace/scripts/corevelos-ci-test.sh postbuild
+          cd /workspace/_output/go-core && sha256sum cubelet cubemaster > SHA256SUMS-go-core-amd64.txt
+          ls -lh /workspace/_output/go-core
+          EOF
+          install -D -m 0755 /tmp/build-go-core.sh _output/build-go-core.sh
+          make builder-run \
+            BUILDER_IMAGE="${BUILDER_IMAGE}" \
+            BUILDER_CMD="bash /workspace/_output/build-go-core.sh"
+
+      - name: Upload go-core binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: corevelos-go-core-${{ needs.prepare.outputs.version }}-amd64
+          path: |
+            _output/go-core/cubelet
+            _output/go-core/cubemaster
+            _output/go-core/SHA256SUMS-go-core-amd64.txt
+          if-no-files-found: error
+          retention-days: 14
+
   publish_release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
+    if: ${{ (github.event.inputs.components || 'full') == 'full' }}
     needs:
       - prepare
       - build_one_click_amd64
