@@ -112,12 +112,14 @@ The underlying runtime targets **Linux with KVM support** (`x86_64` or `ARM64`).
 
 ## Corevelos Ecosystem
 
-Explore the rest of the Corevelos open-source client ecosystem:
+Explore the rest of the Corevelos open-source platform and client ecosystem:
 
+- [**`Corevelos/Corevelos`**](https://github.com/Corevelos/Corevelos) — Control plane & web console (Fastify 5 REST API, React 19 UI, `/mcp`, App Hosting, Managed PostgreSQL 17, Docker Compose self-hosting)
 - [**`corevelos-sdk-typescript`**](https://github.com/Corevelos/corevelos-sdk-typescript) — TypeScript / Node.js SDK
 - [**`corevelos-sdk-python`**](https://github.com/Corevelos/corevelos-sdk-python) — Python SDK
 - [**`corevelos-cli`**](https://github.com/Corevelos/corevelos-cli) — Command-line client
 - [**`corevelos-mcp`**](https://github.com/Corevelos/corevelos-mcp) — Model Context Protocol (MCP) server
+- [**`skills`**](https://github.com/Corevelos/skills) — Official portable Agent Skills (`agentskills.io`)
 
 ---
 
