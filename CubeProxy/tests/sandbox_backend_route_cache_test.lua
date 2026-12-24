@@ -61,6 +61,7 @@ local response_body
 local logs = {}
 
 ngx = {
+    ctx = {},
     ERR = "ERR",
     WARN = "WARN",
     var = {
@@ -236,5 +237,65 @@ for _ = 1, 3 do
     expect_sandbox_gone("cross", "8080")
 end
 assert(redis_calls == calls_before + 3, "every request for a stripped route must reload, not hit")
+
+-- A successful wake permits one fresh Redis read. It is neither a route nor
+-- permission to skip traffic-token authorization or request a second wake.
+local sid = string.rep("a", 32)
+local wakes = 0
+local wake_status = 503
+local resumed
+ngx.HTTP_POST = 8
+ngx.location = { capture = function(path, opts)
+    assert(path == "/_master_wake" and opts.method == ngx.HTTP_POST)
+    assert(opts.body == '{"sandbox_id":"' .. sid .. '"}')
+    if wakes == 0 then
+        assert(opts.ctx == nil, "no wake context without a proxy span")
+    else
+        assert(opts.ctx ~= ngx.ctx and not opts.ctx.cube_trace)
+        assert(opts.ctx.wake_traceparent == "00-" .. string.rep("b", 32) .. "-" .. string.rep("c", 16) .. "-01")
+    end
+    wakes = wakes + 1
+    if resumed then routes[sid] = resumed end
+    return { status = wake_status }
+end }
+routes[sid] = { "HostID", "node-remote", "HostIP", "10.0.0.9",
+    "AllowPublicTraffic", "false", "TrafficAccessToken", "tok" }
+ngx.var.http_e2b_traffic_access_token = nil
+host, port, status = resolve(sid)
+assert(status == 403 and wakes == 0, "unauthorized wake")
+ngx.var.http_e2b_traffic_access_token = "tok"
+host, port, status = resolve(sid)
+assert(status == 503 and wakes == 1 and ngx.header["Retry-After"] == "2")
+ngx.ctx.cube_trace = { trace_id = string.rep("b", 32), span_id = string.rep("c", 16) }
+wake_status = 502
+expect_sandbox_gone(sid, "8080")
+assert(wakes == 2)
+wake_status = 200
+expect_sandbox_gone(sid, "8080")
+assert(wakes == 3, "must not wake twice without a new route")
+resumed = { "HostID", "node-remote", "HostIP", "10.0.0.9", "SandboxIP", "192.168.0.11",
+    "AllowPublicTraffic", "false", "TrafficAccessToken", "new-token", "8080", "31000" }
+host, port, status = resolve(sid)
+assert(status == 403 and wakes == 4, "fresh route must recheck access")
+ngx.var.http_e2b_traffic_access_token = "new-token"
+host, port, status = resolve(sid)
+assert(host == "10.0.0.9" and port == "31000" and wakes == 4)
+host, port, status = resolve(sid, "9999")
+assert(status == 502 and wakes == 4, "missing port is not a wake signal")
+backend_cache.invalidate_sandbox(sid)
+routes[sid] = nil
+redis_down = true
+host, port, status = resolve(sid)
+assert(status == 503 and wakes == 4, "Redis read failure is not a wake signal")
+redis_down = false
+host, port, status = resolve(sid)
+assert(host == "10.0.0.9" and port == "31000" and wakes == 5,
+    "Master may confirm access and restore a missing route")
+backend_cache.invalidate_sandbox(sid)
+routes[sid] = nil
+wake_status = 403
+resumed = nil
+host, port, status = resolve(sid)
+assert(status == 403 and wakes == 6, "Master denial on a missing route must propagate")
 
 print("sandbox_backend route cache tests passed")

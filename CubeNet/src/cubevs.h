@@ -33,6 +33,7 @@
 
 #define MAX_ENTRIES			8192
 #define MAX_IP_RULE_ENTRIES		8192
+#define MAX_GLOBAL_POLICY_ENTRIES	4096
 #define MAX_DOMAIN_RULE_ENTRIES		1024
 #define MAX_PORTS			65536
 #define MAX_SESSIONS			1048576
@@ -79,6 +80,10 @@
  * prefix (0xCE?? masked by cube_l7_mark_mask) so cube marks do not collide
  * with unrelated mark bits users may set elsewhere. iptables uses
  * `-m mark --mark VAL/MASK` to match on cube-owned bits only.
+ *
+ * Namespace allocation: 0xCE010000 HTTP, 0xCE020000 HTTPS, 0xCE030000
+ * reserved for localgw internal Cubelet probe sockets (SO_MARK). The probe
+ * mark globals live in localgw.bpf.c so mvmtap/nodenic objects stay unchanged.
  *
  * These are const volatile globals (not macros) so a deployment can override
  * them at load time from userspace (rewriteConstants, sourced from the same
@@ -215,7 +220,8 @@ struct mvm_meta {
 	__u8 dns_policy_flags;
 	__u8 reserved0[3];	/* aligns policy_version; reserved starts at an odd offset */
 	__u32 policy_version;
-	__u8 reserved[48];
+	__u64 last_active_ns;	/* approximate monotonic ns of last mapped inbound packet (unlocked; may step back) */
+	__u8 reserved[40];
 };
 
 /* https://elixir.bootlin.com/linux/v5.4.217/source/include/uapi/linux/if_arp.h#L144 */

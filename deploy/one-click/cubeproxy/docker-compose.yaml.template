@@ -5,18 +5,32 @@ services:
     container_name: __CUBE_PROXY_CONTAINER_NAME__
     restart: unless-stopped
     network_mode: host
+    # Raise container nofile above containerd/systemd's 1024 soft default.
+    # nginx master opens all reuseport listening sockets before forking workers
+    # (so worker_rlimit_nofile does not help), and on hosts with fs.nr_open >=
+    # 100000 workers need a hard ceiling >= worker_rlimit_nofile without
+    # CAP_SYS_RESOURCE. up-cube-proxy.sh clamps these values to host fs.nr_open
+    # at render time so hardened hosts still start.
+    ulimits:
+      nofile:
+        soft: __CUBE_PROXY_NOFILE_SOFT__
+        hard: __CUBE_PROXY_NOFILE_HARD__
     environment:
-      # Prometheus request metrics (opt-in; LISTEN honored only when enabled).
+      CUBE_PROXY_ADMIN_TOKEN: "${CUBE_PROXY_ADMIN_TOKEN:-}"
+      CUBE_IDLE_MASTER_ADDR: "${CUBE_IDLE_MASTER_ADDR:-}"
+      # Prometheus request metrics (LISTEN honored only when enabled).
       CUBE_PROXY_METRICS_ENABLE: "__CUBE_PROXY_METRICS_ENABLE__"
       CUBE_PROXY_METRICS_LISTEN: "__CUBE_PROXY_METRICS_LISTEN__"
+      # Request tracing (opt-in). Compose reads the exported one-click .env.
+      CUBE_PROXY_OTEL_ENDPOINT: "__CUBE_PROXY_OTEL_ENDPOINT__"
+      CUBE_PROXY_OTEL_SERVICE_NAME: "__CUBE_PROXY_OTEL_SERVICE_NAME__"
+      CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS: "__CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS__"
+      CUBE_PROXY_OTEL_TIMEOUT_MS: "__CUBE_PROXY_OTEL_TIMEOUT_MS__"
       # ── Service registration (consumed by lua/proxy_registry.lua) ────────
-      # These let this replica announce itself to Redis so
-      # cube-lifecycle-manager can discover it and route pause/resume
-      # coordination through this admin server.
+      # Master discovers this replica to invalidate cached routes.
       CUBE_PROXY_REGISTRY_ENABLE: "__CUBE_PROXY_REGISTRY_ENABLE__"
       CUBE_PROXY_ID: "__CUBE_PROXY_ID__"
       CUBE_PROXY_ADMIN_URL: "__CUBE_PROXY_ADMIN_URL__"
-      CUBE_PROXY_RESUME_URL: "__CUBE_PROXY_RESUME_URL__"
       CUBE_PROXY_NODE_IP: "__CUBE_PROXY_NODE_IP__"
       CUBE_PROXY_VERSION: "__CUBE_PROXY_VERSION__"
       CUBE_PROXY_HEARTBEAT_INTERVAL_MS: "__CUBE_PROXY_HEARTBEAT_INTERVAL_MS__"

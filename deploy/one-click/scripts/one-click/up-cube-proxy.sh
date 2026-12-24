@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Tencent. All rights reserved.
 #
-# Bring up cube-proxy on the control node from a pre-published image
-# (mirrors up-cube-lifecycle-manager.sh / cube-egress).
+# Bring up cube-proxy on the control node from a release-matched image.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,35 +28,7 @@ GLOBAL_CONF="${PROXY_DIR}/global.conf"
 COMPOSE_TEMPLATE="${PROXY_DIR}/docker-compose.yaml.template"
 COMPOSE_FILE="${PROXY_DIR}/docker-compose.yaml"
 
-# Image resolution priority mirrors up-cube-lifecycle-manager.sh:
-#   1. CUBE_SANDBOX_CUBE_PROXY_IMAGE (explicit operator override)
-#   2. MIRROR=cn  → cn.tencentcloudcr.com (China-region pull-through)
-#   3. default    → int.tencentcloudcr.com (overseas/international)
-#
-# The image is published by CubeProxy/Makefile's `make push` to both
-# registries under the same :v0.8.0 tag; either default resolves
-# to whatever the operator most recently published.
-#
-# Compatibility: CUBE_PROXY_IMAGE_TAG is deprecated (local compose build era).
-# A non-default leftover value is honored once with a warning; the old default
-# cube-proxy:one-click is ignored so upgrades adopt the pre-published image.
-CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0"
-CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.8.0"
-if [[ -z "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" && -n "${CUBE_PROXY_IMAGE_TAG:-}" ]]; then
-  if [[ "${CUBE_PROXY_IMAGE_TAG}" == "cube-proxy:one-click" ]]; then
-    log "CUBE_PROXY_IMAGE_TAG=cube-proxy:one-click is deprecated and ignored; set CUBE_SANDBOX_CUBE_PROXY_IMAGE or MIRROR to select the pre-published cube-proxy image"
-  else
-    log "CUBE_PROXY_IMAGE_TAG is deprecated; using ${CUBE_PROXY_IMAGE_TAG}. Set CUBE_SANDBOX_CUBE_PROXY_IMAGE instead"
-    CUBE_SANDBOX_CUBE_PROXY_IMAGE="${CUBE_PROXY_IMAGE_TAG}"
-  fi
-fi
-if [[ -n "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
-  CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
-elif [[ "${MIRROR:-}" == "cn" ]]; then
-  CUBE_PROXY_IMAGE="${CUBE_PROXY_IMAGE_CN_DEFAULT}"
-else
-  CUBE_PROXY_IMAGE="${CUBE_PROXY_IMAGE_INT_DEFAULT}"
-fi
+CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE:?set a matching Master-wake capable Proxy image}"
 CUBE_PROXY_CONTAINER_NAME="${CUBE_PROXY_CONTAINER_NAME:-cube-proxy}"
 CUBE_SANDBOX_NODE_IP="${CUBE_SANDBOX_NODE_IP:-}"
 CUBE_PROXY_REDIS_IP="${CUBE_PROXY_REDIS_IP:-127.0.0.1}"
@@ -77,41 +48,26 @@ CUBE_PROXY_HTTP_PORT="${CUBE_PROXY_HTTP_PORT:-80}"
 CUBE_PROXY_GRPC_PORT="${CUBE_PROXY_GRPC_PORT:-9090}"
 CUBE_PROXY_SSL_CERT="${CUBE_PROXY_SSL_CERT:-cube.app+3.pem}"
 CUBE_PROXY_SSL_KEY="${CUBE_PROXY_SSL_KEY:-cube.app+3-key.pem}"
-# Address the /admin/* server binds to. Defaults to the node's
-# cluster-reachable IP so cube-lifecycle-manager (running on the control
-# node) can push meta / state updates here. Token auth via
-# $cube_admin_token below prevents outside abuse; operators may further
-# tighten this with iptables / security groups.
+# Master must reach this listener to invalidate stale routes. Restrict the
+# admin listener to the trusted control plane.
 CUBE_PROXY_ADMIN_LISTEN="${CUBE_PROXY_ADMIN_LISTEN:-${CUBE_SANDBOX_NODE_IP}}"
 # Port the /admin/* server binds to. cube-proxy uses host networking, so this
 # port must be free on the host; override when 8082 is already taken.
 CUBE_PROXY_ADMIN_PORT="${CUBE_PROXY_ADMIN_PORT:-8082}"
 
-# Address of cube-lifecycle-manager reachable from this cube-proxy replica.
-# Consumed by the Lua $cube_sidecar_addr variable used by the
-# /_sidecar_resume internal sub-location. In the single-control-node
-# deployment CLM lives on the same node as cube-proxy (both use host
-# networking), so the default points at the local node IP. Override when
-# CLM is elsewhere on the intra-cluster network.
-CUBE_LCM_HOST="${CUBE_LCM_HOST:-${CUBE_SANDBOX_NODE_IP}}"
-CUBE_LCM_PORT="${CUBE_LCM_PORT:-8083}"
-CUBE_SIDECAR_NGX_ADDR="${CUBE_SIDECAR_NGX_ADDR:-${CUBE_LCM_HOST}:${CUBE_LCM_PORT}}"
-
-# Optional shared secret accepted by CubeProxy's /admin/* endpoints. When
-# admin listens on the node IP (default), setting this to a non-empty
-# value gates loopback-bypass abuse; leave empty for single-host dev.
-CUBE_ADMIN_TOKEN="${CUBE_ADMIN_TOKEN:-}"
-
-# CubeProxy Prometheus request metrics (opt-in).
-CUBE_PROXY_METRICS_ENABLE="${CUBE_PROXY_METRICS_ENABLE:-0}"
+# CubeProxy Prometheus request metrics (enabled by default).
+CUBE_PROXY_METRICS_ENABLE="${CUBE_PROXY_METRICS_ENABLE:-1}"
 CUBE_PROXY_METRICS_LISTEN="${CUBE_PROXY_METRICS_LISTEN:-127.0.0.1:18082}"
+CUBE_PROXY_OTEL_ENDPOINT="${CUBE_PROXY_OTEL_ENDPOINT:-}"
+CUBE_PROXY_OTEL_SERVICE_NAME="${CUBE_PROXY_OTEL_SERVICE_NAME:-cube-proxy}"
+CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS="${CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS:-2000}"
+CUBE_PROXY_OTEL_TIMEOUT_MS="${CUBE_PROXY_OTEL_TIMEOUT_MS:-2000}"
 
-# ── CubeProxy service registration for cube-lifecycle-manager discovery ──
-# Enabled by default now that CLM owns lifecycle coordination.
+# Master discovers replicas for route-cache invalidation.
+load_idle_role_env cube-proxy
 CUBE_PROXY_REGISTRY_ENABLE="${CUBE_PROXY_REGISTRY_ENABLE:-1}"
 CUBE_PROXY_ID="${CUBE_PROXY_ID:-${CUBE_SANDBOX_NODE_IP}:${CUBE_PROXY_ADMIN_PORT}}"
 CUBE_PROXY_ADMIN_URL="${CUBE_PROXY_ADMIN_URL:-http://${CUBE_SANDBOX_NODE_IP}:${CUBE_PROXY_ADMIN_PORT}}"
-CUBE_PROXY_RESUME_URL="${CUBE_PROXY_RESUME_URL:-${CUBE_PROXY_ADMIN_URL}}"
 CUBE_PROXY_NODE_IP="${CUBE_PROXY_NODE_IP:-${CUBE_SANDBOX_NODE_IP}}"
 CUBE_PROXY_VERSION="${CUBE_PROXY_VERSION:-}"
 CUBE_PROXY_HEARTBEAT_INTERVAL_MS="${CUBE_PROXY_HEARTBEAT_INTERVAL_MS:-5000}"
@@ -119,7 +75,7 @@ CUBE_PROXY_REGISTRY_REDIS_HOST="${CUBE_PROXY_REGISTRY_REDIS_HOST:-${CUBE_PROXY_R
 CUBE_PROXY_REGISTRY_REDIS_PORT="${CUBE_PROXY_REGISTRY_REDIS_PORT:-${CUBE_PROXY_REDIS_PORT}}"
 CUBE_PROXY_REGISTRY_REDIS_PASSWORD="${CUBE_PROXY_REGISTRY_REDIS_PASSWORD:-${CUBE_PROXY_REDIS_PASSWORD}}"
 # Prefer CUBE_EXTERNAL_REDIS_DB; keep legacy per-component knobs as fallback
-# for hand-written / Terraform envs that still set them alone.
+# for hand-written envs that still set them alone.
 if [[ -z "${CUBE_EXTERNAL_REDIS_DB:-}" \
    && -n "${CUBE_PROXY_REDIS_DB:-}" \
    && -n "${CUBE_PROXY_REGISTRY_REDIS_DB:-}" ]]; then
@@ -220,9 +176,86 @@ render_template_atomic \
   -e "s/__CUBE_PROXY_REDIS_SENTINEL_NODES__/$(escape_sed "${CUBE_PROXY_REDIS_SENTINEL_NODES}" '/')/g" \
   -e "s/__CUBE_PROXY_REDIS_SENTINEL_PASSWORD__/$(escape_sed "${CUBE_PROXY_REDIS_SENTINEL_PASSWORD}" '/')/g" \
   -e "s/__CUBE_PROXY_REDIS_DB__/$(escape_sed "${CUBE_PROXY_REDIS_DB}" '/')/g" \
-  -e "s/__CUBE_PROXY_HOST_IP__/$(escape_sed "${CUBE_SANDBOX_NODE_IP}" '/')/g" \
-  -e "s#__CUBE_SIDECAR_NGX_ADDR__#$(escape_sed "${CUBE_SIDECAR_NGX_ADDR}" '#')#g" \
-  -e "s#__CUBE_ADMIN_TOKEN__#$(escape_sed "${CUBE_ADMIN_TOKEN}" '#')#g"
+  -e "s/__CUBE_PROXY_HOST_IP__/$(escape_sed "${CUBE_SANDBOX_NODE_IP}" '/')/g"
+
+# Default worker_processes to min(nproc, 16). Unbounded worker_processes=auto
+# on 128-512 CPU hosts opens 3*N reuseport sockets + 2*N IPC FDs in the master
+# process and faults ~42 MB/worker for worker_connections=100000 (>20 GB idle
+# RSS at 512 CPUs) while multiplying per-worker Redis pools and OTLP timers.
+resolve_cube_proxy_worker_processes() {
+  local want="${CUBE_PROXY_WORKER_PROCESSES:-}"
+  local max_auto=16
+  local detected
+
+  if [[ -z "${want}" ]]; then
+    detected="$(nproc 2>/dev/null || echo 4)"
+    if [[ ! "${detected}" =~ ^[1-9][0-9]*$ ]]; then
+      detected=4
+    elif (( detected > max_auto )); then
+      detected="${max_auto}"
+    fi
+    CUBE_PROXY_WORKER_PROCESSES="${detected}"
+    return 0
+  fi
+
+  if [[ "${want}" == "auto" ]]; then
+    CUBE_PROXY_WORKER_PROCESSES="${want}"
+    return 0
+  fi
+
+  if [[ "${want}" =~ ^[1-9][0-9]*$ ]]; then
+    if (( want > 64 )); then
+      log "WARNING: CUBE_PROXY_WORKER_PROCESSES=${want} is high; each worker allocates ~42 MB for worker_connections=100000 plus per-worker Redis pools"
+    fi
+    CUBE_PROXY_WORKER_PROCESSES="${want}"
+    return 0
+  fi
+
+  die "CUBE_PROXY_WORKER_PROCESSES must be a positive integer or 'auto', got: '${want}'"
+}
+
+# Resolve container ulimits.nofile (soft/hard) and clamp to host fs.nr_open.
+# Unlike systemd's LimitNOFILE=, OCI runtimes (runc) fail container creation
+# with EPERM if nofile exceeds fs.nr_open. Clamping keeps hardened hosts
+# bootable (if fs.nr_open < 100000, nginx logs a non-fatal alert and runs with
+# the clamped ceiling), while standard hosts (fs.nr_open >= 100000) keep master
+# well above 1024 and give workers a hard ceiling >= worker_rlimit_nofile
+# (100000) without CAP_SYS_RESOURCE.
+resolve_cube_proxy_nofile_limits() {
+  local soft="${CUBE_PROXY_NOFILE_SOFT:-65536}"
+  local hard="${CUBE_PROXY_NOFILE_HARD:-524288}"
+  local nr_open_path="${CUBE_PROXY_NR_OPEN_PATH:-/proc/sys/fs/nr_open}"
+  local nr_open=""
+
+  [[ "${soft}" =~ ^[1-9][0-9]*$ ]] \
+    || die "CUBE_PROXY_NOFILE_SOFT must be a positive integer, got: '${soft}'"
+  [[ "${hard}" =~ ^[1-9][0-9]*$ ]] \
+    || die "CUBE_PROXY_NOFILE_HARD must be a positive integer, got: '${hard}'"
+  (( soft <= hard )) \
+    || die "CUBE_PROXY_NOFILE_SOFT (${soft}) must be <= CUBE_PROXY_NOFILE_HARD (${hard})"
+
+  if [[ -r "${nr_open_path}" ]]; then
+    nr_open="$(<"${nr_open_path}")"
+    nr_open="${nr_open//[[:space:]]/}"
+    if [[ "${nr_open}" =~ ^[1-9][0-9]*$ ]]; then
+      if (( hard > nr_open )); then
+        log "clamping cube-proxy nofile hard limit from ${hard} to host fs.nr_open (${nr_open})"
+        hard="${nr_open}"
+      fi
+      if (( soft > hard )); then
+        log "clamping cube-proxy nofile soft limit from ${soft} to ${hard}"
+        soft="${hard}"
+      fi
+    fi
+  fi
+
+  CUBE_PROXY_NOFILE_SOFT="${soft}"
+  CUBE_PROXY_NOFILE_HARD="${hard}"
+}
+
+resolve_cube_proxy_worker_processes
+resolve_cube_proxy_nofile_limits
+log "cube-proxy worker_processes=${CUBE_PROXY_WORKER_PROCESSES} nofile=${CUBE_PROXY_NOFILE_SOFT}:${CUBE_PROXY_NOFILE_HARD}"
 
 NGINX_TEMPLATE="${PROXY_DIR}/nginx.conf.template"
 NGINX_CONF="${PROXY_DIR}/nginx.conf"
@@ -230,6 +263,7 @@ ensure_file "${NGINX_TEMPLATE}"
 render_template_atomic \
   "${NGINX_TEMPLATE}" \
   "${NGINX_CONF}" \
+  -e "s/__CUBE_PROXY_WORKER_PROCESSES__/$(escape_sed "${CUBE_PROXY_WORKER_PROCESSES}")/g" \
   -e "s/__CUBE_PROXY_HTTPS_PORT__/$(escape_sed "${CUBE_PROXY_HTTPS_PORT}")/g" \
   -e "s/__CUBE_PROXY_HTTP_PORT__/$(escape_sed "${CUBE_PROXY_HTTP_PORT}")/g" \
   -e "s/__CUBE_PROXY_GRPC_PORT__/$(escape_sed "${CUBE_PROXY_GRPC_PORT}")/g" \
@@ -238,20 +272,37 @@ render_template_atomic \
   -e "s/__CUBE_PROXY_SSL_CERT__/$(escape_sed "${CUBE_PROXY_SSL_CERT}")/g" \
   -e "s/__CUBE_PROXY_SSL_KEY__/$(escape_sed "${CUBE_PROXY_SSL_KEY}")/g"
 
+# Escape YAML double-quoted content and Compose interpolation before sed.
+escape_compose_value() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//\$/\$\$}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\t'/\\t}"
+  escape_sed "${value}" '#'
+}
+
 render_template_atomic \
   "${COMPOSE_TEMPLATE}" \
   "${COMPOSE_FILE}" \
   -e "s#__CUBE_PROXY_IMAGE__#$(escape_sed "${CUBE_PROXY_IMAGE}" '#')#g" \
   -e "s#__CUBE_PROXY_CONTAINER_NAME__#$(escape_sed "${CUBE_PROXY_CONTAINER_NAME}" '#')#g" \
+  -e "s#__CUBE_PROXY_NOFILE_SOFT__#$(escape_sed "${CUBE_PROXY_NOFILE_SOFT}" '#')#g" \
+  -e "s#__CUBE_PROXY_NOFILE_HARD__#$(escape_sed "${CUBE_PROXY_NOFILE_HARD}" '#')#g" \
   -e "s#__CUBE_PROXY_CERT_DIR__#$(escape_sed "${CERT_DIR}" '#')#g" \
   -e "s#__CUBE_PROXY_GLOBAL_CONF__#$(escape_sed "${GLOBAL_CONF}" '#')#g" \
   -e "s#__CUBE_PROXY_NGINX_CONF__#$(escape_sed "${NGINX_CONF}" '#')#g" \
   -e "s#__CUBE_PROXY_METRICS_ENABLE__#$(escape_sed "${CUBE_PROXY_METRICS_ENABLE}" '#')#g" \
   -e "s#__CUBE_PROXY_METRICS_LISTEN__#$(escape_sed "${CUBE_PROXY_METRICS_LISTEN}" '#')#g" \
+  -e "s#__CUBE_PROXY_OTEL_ENDPOINT__#$(escape_compose_value "${CUBE_PROXY_OTEL_ENDPOINT}")#g" \
+  -e "s#__CUBE_PROXY_OTEL_SERVICE_NAME__#$(escape_compose_value "${CUBE_PROXY_OTEL_SERVICE_NAME}")#g" \
+  -e "s#__CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS__#$(escape_compose_value "${CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS}")#g" \
+  -e "s#__CUBE_PROXY_OTEL_TIMEOUT_MS__#$(escape_compose_value "${CUBE_PROXY_OTEL_TIMEOUT_MS}")#g" \
   -e "s#__CUBE_PROXY_REGISTRY_ENABLE__#$(escape_sed "${CUBE_PROXY_REGISTRY_ENABLE}" '#')#g" \
   -e "s#__CUBE_PROXY_ID__#$(escape_sed "${CUBE_PROXY_ID}" '#')#g" \
   -e "s#__CUBE_PROXY_ADMIN_URL__#$(escape_sed "${CUBE_PROXY_ADMIN_URL}" '#')#g" \
-  -e "s#__CUBE_PROXY_RESUME_URL__#$(escape_sed "${CUBE_PROXY_RESUME_URL}" '#')#g" \
   -e "s#__CUBE_PROXY_NODE_IP__#$(escape_sed "${CUBE_PROXY_NODE_IP}" '#')#g" \
   -e "s#__CUBE_PROXY_VERSION__#$(escape_sed "${CUBE_PROXY_VERSION}" '#')#g" \
   -e "s#__CUBE_PROXY_HEARTBEAT_INTERVAL_MS__#$(escape_sed "${CUBE_PROXY_HEARTBEAT_INTERVAL_MS}" '#')#g" \
@@ -272,13 +323,24 @@ fi
 compose_run down --remove-orphans >/dev/null 2>&1 || true
 docker_rm_if_exists "${CUBE_PROXY_CONTAINER_NAME}"
 
-# Host networking: HTTP/HTTPS/gRPC/admin must be free. Name the specific
-# override variable so a collision on 80 does not tell the operator to change
-# CUBE_PROXY_ADMIN_PORT.
-for entry in "${CUBE_PROXY_HTTP_PORT}:CUBE_PROXY_HTTP_PORT" \
-             "${CUBE_PROXY_HTTPS_PORT}:CUBE_PROXY_HTTPS_PORT" \
-             "${CUBE_PROXY_GRPC_PORT}:CUBE_PROXY_GRPC_PORT" \
-             "${CUBE_PROXY_ADMIN_PORT}:CUBE_PROXY_ADMIN_PORT"; do
+# Host networking: HTTP/HTTPS/gRPC/admin (and metrics when enabled) must be
+# free. Name the specific override variable so a collision on 80 does not tell
+# the operator to change CUBE_PROXY_ADMIN_PORT.
+proxy_ports=(
+  "${CUBE_PROXY_HTTP_PORT}:CUBE_PROXY_HTTP_PORT"
+  "${CUBE_PROXY_HTTPS_PORT}:CUBE_PROXY_HTTPS_PORT"
+  "${CUBE_PROXY_GRPC_PORT}:CUBE_PROXY_GRPC_PORT"
+  "${CUBE_PROXY_ADMIN_PORT}:CUBE_PROXY_ADMIN_PORT"
+)
+case "${CUBE_PROXY_METRICS_ENABLE,,}" in
+  1|on|true|yes)
+    metrics_port="${CUBE_PROXY_METRICS_LISTEN##*:}"
+    if [[ "${metrics_port}" =~ ^[0-9]+$ ]]; then
+      proxy_ports+=("${metrics_port}:CUBE_PROXY_METRICS_LISTEN")
+    fi
+    ;;
+esac
+for entry in "${proxy_ports[@]}"; do
   port="${entry%%:*}"
   override_var="${entry##*:}"
   if command_output_contains_fixed_string "LISTEN" ss -lnt "( sport = :${port} )"; then
@@ -294,7 +356,7 @@ if docker_image_exists "${CUBE_PROXY_IMAGE}"; then
 else
   log "local image not found; pulling ${CUBE_PROXY_IMAGE}"
   docker pull "${CUBE_PROXY_IMAGE}" >/dev/null || \
-    die "pull failed for ${CUBE_PROXY_IMAGE} and no local copy is cached; check registry reachability and credentials (or set MIRROR=cn / CUBE_SANDBOX_CUBE_PROXY_IMAGE)"
+    die "pull failed for ${CUBE_PROXY_IMAGE} and no local copy is cached; check registry reachability, credentials and CUBE_SANDBOX_CUBE_PROXY_IMAGE"
 fi
 
 if [[ "${COMPOSE_DETACH}" == "0" ]]; then

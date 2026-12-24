@@ -49,7 +49,7 @@ export interface TemplateDetail extends TemplateSummary {
   createRequest?: unknown;
   networkType?: string | null;
   allowInternetAccess?: boolean | null;
-  /** CoW backend (xfs|jfs|s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). CubeMaster returns `backend`, falling back to `storage_backend`. Empty/absent means the historical xfs path. */
+  /** CoW backend (xfs|jfs|cubestor). CubeMaster returns `backend`, falling back to `storage_backend`. Empty/absent means the historical xfs path. */
   backend?: string | null;
 }
 
@@ -235,7 +235,6 @@ function mapNode(dto: ApiNodeView): ClusterNodeView {
 }
 
 const DEFAULT_RESUME_BODY: SandboxResumeRequest = {
-  timeout: 15,
   autoPause: false,
 };
 
@@ -322,6 +321,7 @@ export const templateApi = {
     allowOut?: string[];
     denyOut?: string[];
     with_cube_ca?: boolean;
+    with_cube_ca_env?: boolean;
   }) => api<unknown>('/templates', { method: 'POST', body: JSON.stringify(body) }),
   rebuild: (id: string) =>
     api<unknown>(`/templates/${id}`, { method: 'POST', body: JSON.stringify({}) }),

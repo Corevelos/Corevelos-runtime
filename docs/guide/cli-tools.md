@@ -13,7 +13,7 @@ Use these tools from trusted operator machines only. They bypass the public Cube
 | `cubecli` | The compute node that runs Cubelet and containerd | Local Cubelet/containerd state | Per-node sandbox/container inspection, container shell, logs, storage cleanup, local runtime debugging |
 | `cube-runtime` | The compute node that hosts the sandbox MVM | Local CubeShim hybrid-vsock/debug console | Enter the guest MVM or run low-level VM snapshot helpers |
 
-The one-click installer creates `/usr/local/bin` symlinks for `cube-runtime`, `containerd-shim-cube-rs`, `cubecli`, `cubemastercli`, and `cubeopscli`. `cubemastercli` and `cubeopscli` are included in the release package and installed on the Terraform jumpserver.
+The one-click installer creates `/usr/local/bin` symlinks for `cube-runtime`, `containerd-shim-cube-rs`, `cubecli`, `cubemastercli`, and `cubeopscli`. `cubemastercli` and `cubeopscli` are included in the release package.
 
 ## `cubemastercli`
 
@@ -43,10 +43,15 @@ cubemastercli --address <cubemaster-host> --port 8089 tpl ls
 # Show template metadata and node replicas.
 cubemastercli --address <cubemaster-host> --port 8089 tpl info <template-id>
 
-# Rebuild or redistribute a template on one node after adding compute capacity.
+# Immediately redistribute/rebuild a template on specific node(s) (or add a node to a --node-scoped template).
 cubemastercli --address <cubemaster-host> --port 8089 tpl redo \
   --template-id <template-id> \
   --node <node-id-or-host>
+
+# Redo across all healthy nodes and clear any previous --node scope so future nodes backfill automatically.
+cubemastercli --address <cubemaster-host> --port 8089 tpl redo \
+  --template-id <template-id> \
+  --all-nodes
 
 # Create a template from an OCI image.
 cubemastercli --address <cubemaster-host> --port 8089 tpl create-from-image \
@@ -89,7 +94,7 @@ cubeopscli version
 cubeopscli version --versiononly
 ```
 
-Deleting a node requires it to be **isolated and free of sandboxes**; in a batch, a failure on one node does not stop the rest, and the command exits non-zero if any deletion fails. `delete` is aliased as `rm`; use `--force` to delete when the sandbox inventory cannot be verified (isolation is still required).
+Deleting a node requires it to be **isolated and free of sandboxes** (`rm` is an alias for `delete`); in a batch, one failure does not stop the rest. In an emergency, `--force` skips checks and clears control-plane leftovers (isolation is still required).
 
 `cubeopscli --version` and `cubeopscli version` print the release version (e.g. `cubeopscli v0.7.0 (<commit>) built at <timestamp>`); `cubeopscli version --versiononly` prints just the semantic version.
 

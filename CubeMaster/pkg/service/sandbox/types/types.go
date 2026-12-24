@@ -77,7 +77,7 @@ type CreateCubeSandboxReq struct {
 	DistributionScope []string          `json:"distribution_scope,omitempty"`
 	InstanceType      string            `json:"instance_type,omitempty"`
 	NetworkType       string            `json:"network_type,omitempty"`
-	// Backend is the CoW store (xfs｜s3) for snapshot restore / create-from-snap.
+	// Backend is the CoW store (xfs/jfs/cubestor) for snapshot restore / create-from-snap.
 	// Empty means xfs.
 	Backend string `json:"backend,omitempty"`
 
@@ -97,10 +97,7 @@ type CreateCubeSandboxReq struct {
 	RuntimeHandler string `json:"runtime_handler,omitempty"`
 	Namespace      string `json:"namespace,omitempty"`
 
-	// AutoPause asks CubeMaster (via the lifecycle subsystem) to publish this
-	// sandbox to the auto-pause registry: once the proxy reports it has been
-	// idle for `Timeout` seconds the sidecar will pause it. Default false
-	// preserves the historical "never pause" behavior.
+	// AutoPause selects pause instead of kill when the node confirms idle expiry.
 	AutoPause bool `json:"auto_pause,omitempty"`
 
 	// AutoResume signals that an incoming request hitting a paused sandbox
@@ -593,6 +590,10 @@ type ListCubeSandboxReq struct {
 
 	Filter       *CubeSandboxFilter `json:"filter,omitempty"`
 	InstanceType string             `json:"instance_type,omitempty"`
+
+	// SkipPauseBindings leaves out Master pause-binding rows synthesized on
+	// top of the Cubelet scan (used by the node deletion live inventory check).
+	SkipPauseBindings bool `json:"-"`
 }
 
 type ListCubeSandboxRes struct {
@@ -614,8 +615,8 @@ type SandboxBriefData struct {
 	TemplateID string `json:"template_id,omitempty"`
 	Backend    string `json:"backend,omitempty"`
 	// PauseSnapshotID / RemoteStatus / PauseStatus come from the Master pause
-	// binding, not from the node. RemoteStatus is the S3 upload state of the
-	// pause snapshot (empty on xfs); cross-node Resume needs "ready".
+	// binding, not from the node. RemoteStatus is the shared-backend upload
+	// state of the pause snapshot (empty on xfs); cross-node Resume needs "ready".
 	// PauseStatus is only worth showing when it is not READY, e.g.
 	// DELETE_FAILED for a package the node could not sweep.
 	PauseSnapshotID string             `json:"pause_snapshot_id,omitempty"`
@@ -678,6 +679,9 @@ type SandboxData struct {
 	HostIP                 string            `json:"host_ip,omitempty"`
 	SandboxIP              string            `json:"sandbox_ip,omitempty"`
 	TemplateID             string            `json:"template_id,omitempty"`
+	Backend                string            `json:"backend,omitempty"`
+	PauseSnapshotID        string            `json:"pause_snapshot_id,omitempty"`
+	RemoteStatus           string            `json:"remote_status,omitempty"`
 	DiskSizeMB             int32             `json:"disk_size_mb,omitempty"`
 	Annotations            map[string]string `json:"annotations,omitempty"`
 	Labels                 map[string]string `json:"labels,omitempty"`
@@ -775,6 +779,7 @@ type ContainerOverrides struct {
 	WorkingDir      string                    `json:"working_dir,omitempty"`
 	Envs            []*KeyValue               `json:"envs,omitempty"`
 	DnsConfig       *DNSConfig                `json:"dns_config,omitempty"`
+	HostAliases     []*HostAlias              `json:"host_aliases,omitempty"`
 	Resources       *Resource                 `json:"resources,omitempty"`
 	SecurityContext *ContainerSecurityContext `json:"security_context,omitempty"`
 	Probe           *Probe                    `json:"probe,omitempty"`
@@ -818,6 +823,10 @@ type CreateTemplateFromImageReq struct {
 	// See design/cube-egress-ca-bake.md.
 	WithCubeCA *bool `json:"with_cube_ca,omitempty"`
 
+	// WithCubeCAEnv defaults to true when CA baking is enabled. False keeps
+	// the baked CA but disables automatic application runtime trust variables.
+	WithCubeCAEnv *bool `json:"with_cube_ca_env,omitempty"`
+
 	// EnableIvshmem controls whether the template build sandbox should boot
 	// with ivshmem enabled so the captured snapshot already contains the
 	// device topology.
@@ -829,7 +838,7 @@ type CreateTemplateFromImageReq struct {
 	// (required by Android init).
 	CgroupMode *string `json:"cgroup_mode,omitempty"`
 
-	// Backend is the CoW store (xfs｜s3) for this template and every
+	// Backend is the CoW store (xfs/jfs/cubestor) for this template and every
 	// sandbox / pause-snap / commit snapshot created from it. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
 
@@ -845,7 +854,11 @@ type RedoTemplateFromImageReq struct {
 	TemplateID        string   `json:"template_id,omitempty"`
 	DistributionScope []string `json:"distribution_scope,omitempty"`
 	FailedOnly        bool     `json:"failed_only,omitempty"`
-	Wait              bool     `json:"wait,omitempty"`
+	// AllNodes explicitly clears any previous distribution_scope so the redo
+	// targets all healthy nodes and future nodes are backfilled automatically.
+	// Cannot be combined with DistributionScope or FailedOnly.
+	AllNodes bool `json:"all_nodes,omitempty"`
+	Wait     bool `json:"wait,omitempty"`
 }
 
 type RootfsArtifactInfo struct {
@@ -863,7 +876,20 @@ type RootfsArtifactInfo struct {
 	LastError               string `json:"last_error,omitempty"`
 }
 
+type BuildDiagnostics struct {
+	Cause             string   `json:"cause,omitempty"`
+	Phase             string   `json:"phase"`
+	LastCompletedStep string   `json:"lastCompletedStep,omitempty"`
+	FailingStep       string   `json:"failingStep,omitempty"`
+	BudgetMS          int64    `json:"budgetMs,omitempty"`
+	Errors            []string `json:"errors,omitempty"`
+	Stderr            []string `json:"stderr,omitempty"`
+	Hint              string   `json:"hint,omitempty"`
+	Availability      string   `json:"availability"`
+}
+
 type TemplateImageJobInfo struct {
+	Diagnostics             *BuildDiagnostics   `json:"diagnostics,omitempty"`
 	JobID                   string              `json:"job_id,omitempty"`
 	TemplateID              string              `json:"template_id,omitempty"`
 	RequestID               string              `json:"request_id,omitempty"`
@@ -893,6 +919,10 @@ type TemplateImageJobInfo struct {
 	PullTotalLayers         int32               `json:"pull_total_layers,omitempty"`
 	PullCompletedLayers     int32               `json:"pull_completed_layers,omitempty"`
 	PullSpeedBPS            int64               `json:"pull_speed_bps,omitempty"`
+	BuildStep               string              `json:"build_step,omitempty"`
+	BuildStepUnit           string              `json:"build_step_unit,omitempty"`
+	BuildStepDone           int64               `json:"build_step_done,omitempty"`
+	BuildStepTotal          int64               `json:"build_step_total,omitempty"`
 	Artifact                *RootfsArtifactInfo `json:"artifact,omitempty"`
 	Template                *Res                `json:"template,omitempty"`
 }
@@ -965,9 +995,14 @@ type UpdateRequest struct {
 	// window from now. Values below -1 are rejected. Immediate expiry is
 	// set_timeout(0) only. See docs/guide/lifecycle.md — Timeout semantics (canonical).
 	Timeout *int `json:"timeout,omitempty"`
-	// Backend is the CoW store (xfs｜s3) forwarded to Cubelet as
+	// Only Connect requests a minimum window; a direct Resume can replace it.
+	MinimumRemaining bool `json:"minimum_remaining,omitempty"`
+	// Backend is the CoW store (xfs/jfs/cubestor) forwarded to Cubelet as
 	// cube.master.storage.backend. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
+	// DistributionScope optionally constrains which compute node IDs or host IPs
+	// may host the sandbox when resuming from a pause snapshot.
+	DistributionScope []string `json:"distribution_scope,omitempty"`
 }
 
 // UpdateNetworkRequest is the wire shape for POST /cube/sandbox/network. The
@@ -1020,6 +1055,8 @@ type SetTimeoutRequest struct {
 	SandboxID    string `json:"sandboxID"`
 	InstanceType string `json:"instanceType"`
 	Timeout      int32  `json:"timeout"`
+	// MinimumRemaining is the internal Connect contract, not set_timeout.
+	MinimumRemaining bool `json:"minimum_remaining,omitempty"`
 }
 
 // SetTimeoutRes is the master-side response for /cube/sandbox/timeout.

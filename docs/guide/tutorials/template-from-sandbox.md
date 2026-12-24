@@ -18,7 +18,16 @@ cubecli exec -it <sandbox-id> bash
 cubemastercli tpl commit --sandbox-id <sandbox-id>
 ```
 
-After a successful commit, CubeMaster generates a new `tpl-...` template ID and creates its initial replica on the source sandbox's node.
+After a successful commit, CubeMaster generates a new `tpl-...` template ID and registers its origin replica on the source sandbox's node.
+
+## Storage Backend Behavior and Cross-Node Usage
+
+Multi-node availability and `tpl redo` behavior depend on the source sandbox's storage backend:
+
+- **Shared backends (`cubestor`, `jfs`)**: Committed templates can be used directly from shared storage on any compatible node without copying snapshot data, and remain usable on compatible nodes even after the source node is removed. Scheduling automatically limits placement to compatible nodes (see [Machine types](../node-operations.md#machine-types)), and `tpl redo` prepares peer nodes without rebuilding the snapshot.
+- **Local backend (`xfs`)**: Committed templates remain pinned to their origin node as a single-node `READY` template with no cross-node snapshot distribution. Cross-node `tpl redo` is rejected.
+
+> **Upgrade note:** Committed templates created before cross-node commit metadata (`origin_sandbox_id` and frozen host facts) was persisted do not support cross-node `tpl redo`; re-commit the sandbox if cross-node reuse is needed.
 
 ## Specify the Configuration Used to Create Sandboxes from the Template (Advanced)
 

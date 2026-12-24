@@ -135,6 +135,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Sandbox state cannot be confirmed yet; retry
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds to wait before retrying
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
     delete:
       tags:
       - handlers::sandboxes
@@ -208,7 +221,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Sandbox'
         '400':
-          description: Invalid timeout value
+          description: Invalid timeout or distributionScope value
           content:
             application/json:
               schema:
@@ -220,7 +233,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '409':
-          description: Sandbox is not connectable in its current state, or a lifecycle transition conflicts with the request
+          description: Sandbox is not connectable in its current state, a lifecycle transition conflicts with the request, or requested distributionScope cannot be satisfied
           content:
             application/json:
               schema:
@@ -232,7 +245,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed; retry
           headers:
             Retry-After:
               schema:
@@ -499,6 +512,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Another lifecycle operation prevents changing the timeout
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
           content:
@@ -659,17 +678,56 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+  /sandboxes/{sandboxID}/timeout:
+    post:
+      tags:
+      - handlers::sandboxes
+      operationId: set_sandbox_timeout
+      parameters:
+      - name: sandboxID
+        in: path
+        description: Sandbox identifier
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetTimeoutRequest'
+        required: true
+      responses:
+        '204':
+          description: Timeout updated
+        '400':
+          description: Invalid timeout value
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '409':
+          description: Another lifecycle operation prevents changing the timeout
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '500':
+          description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
   /sandboxes/{sandboxID}/volumes:
     post:
       tags:
       - handlers::sandboxes
       operationId: attach_sandbox_volume
-      summary: Attach a plugin volume to a running sandbox
-      description: |-
-        Mounts one existing plugin volume into a running sandbox. The same
-        volume, path, and readOnly flag can be sent again and succeeds. A
-        different path or flag is rejected. Pause, resume, and snapshot keep
-        the mount. There is no detach API.
       parameters:
       - name: sandboxID
         in: path
@@ -700,45 +758,6 @@ paths:
                 $ref: '#/components/schemas/ApiError'
         '409':
           description: Sandbox cannot accept the volume
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-        '500':
-          description: Unexpected backend error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-  /sandboxes/{sandboxID}/timeout:
-    post:
-      tags:
-      - handlers::sandboxes
-      operationId: set_sandbox_timeout
-      parameters:
-      - name: sandboxID
-        in: path
-        description: Sandbox identifier
-        required: true
-        schema:
-          type: string
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SetTimeoutRequest'
-        required: true
-      responses:
-        '204':
-          description: Timeout updated
-        '400':
-          description: Invalid timeout value
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-        '404':
-          description: Sandbox not found
           content:
             application/json:
               schema:
@@ -782,7 +801,7 @@ paths:
           type: string
       - name: backend
         in: query
-        description: Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+        description: Filter by CoW backend (xfs | jfs | cubestor).
         required: false
         schema:
           type: string
@@ -1050,6 +1069,12 @@ paths:
       responses:
         '204':
           description: Template or snapshot deleted; data on nodes unreachable past the 15-minute grace period is cleaned in the background once they return
+        '400':
+          description: Invalid snapshot deletion request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '404':
           description: Template or snapshot not found
           content:
@@ -1057,13 +1082,26 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '409':
-          description: Name matches both a template alias and a snapshot, or several snapshots
+          description: A snapshot operation is in progress or the name matches multiple snapshots or both a snapshot and a template alias
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: The control plane is temporarily unavailable for snapshot deletion
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds to wait before retrying
           content:
             application/json:
               schema:
@@ -1359,7 +1397,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Sandbox'
         '400':
-          description: Invalid timeout value
+          description: Invalid timeout, memory, or distributionScope value
           content:
             application/json:
               schema:
@@ -1371,7 +1409,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '409':
-          description: Paused sandbox cannot be resumed during a conflicting lifecycle transition
+          description: Paused sandbox cannot be resumed during a conflicting lifecycle transition or requested distributionScope cannot be satisfied
           content:
             application/json:
               schema:
@@ -1383,7 +1421,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '503':
-          description: A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry
+          description: The sandbox state or requested minimum idle window could not be confirmed; retry
           headers:
             Retry-After:
               schema:
@@ -1596,6 +1634,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VolumeDetails'
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '401':
           description: Authentication error
           content:
@@ -1632,6 +1676,12 @@ paths:
       responses:
         '204':
           description: Successfully deleted a volume
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '401':
           description: Authentication error
           content:
@@ -1729,6 +1779,25 @@ components:
           type: integer
           format: int32
         message:
+          type: string
+    AttachVolumeRequest:
+      type: object
+      description: |-
+        Request body for POST /sandboxes/{id}/volumes.
+
+        Mounts one existing plugin volume into a running sandbox. The same volume
+        at the same path and read-only flag is success; a different path or flag
+        is rejected by CubeMaster.
+      required:
+      - volumeID
+      - path
+      properties:
+        path:
+          type: string
+          description: Absolute container path below `/`.
+        readOnly:
+          type: boolean
+        volumeID:
           type: string
     BlockIoQosConfig:
       type: object
@@ -1838,6 +1907,15 @@ components:
       type: object
       description: Request body for POST /sandboxes/{id}/connect.
       properties:
+        distributionScope:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+          description: |-
+            Compute node IDs or host IPs eligible to host the sandbox when resuming
+            a paused sandbox (ignored if the sandbox is already running).
         timeout:
           type:
           - integer
@@ -1845,9 +1923,9 @@ components:
           format: int32
           description: |-
             Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-            and a positive value ensures at least that much remaining lifetime. For an
-            already-running sandbox, a shorter positive window is ignored; use
-            POST /sandboxes/{id}/timeout to shorten it.
+            and a positive value ensures at least that much remaining idle time without
+            shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+            to shorten it.
             Zero and values below -1 are invalid.
     ConnectSandboxV2:
       allOf:
@@ -1883,17 +1961,11 @@ components:
       type: object
       description: Request body for POST /sandboxes/{id}/snapshots.
       properties:
-        ttlSeconds:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          description: Lifetime from READY in seconds; omitted or zero means no expiration.
         backend:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
+          description: CoW backend (xfs | jfs | cubestor). Empty means xfs.
         keepMemory:
           type:
           - boolean
@@ -1913,6 +1985,12 @@ components:
           type:
           - string
           - 'null'
+        ttlSeconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Lifetime from READY in seconds; omitted or zero means no expiration.
     CreateTemplateRequest:
       type: object
       description: Body for POST /templates (create from image).
@@ -1954,7 +2032,7 @@ components:
           - string
           - 'null'
           description: |-
-            CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+            CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "cubestor").
             Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
         command:
           type:
@@ -2106,6 +2184,13 @@ components:
           description: |-
             Whether CubeMaster bakes the CubeEgress root CA into the template rootfs.
             Omitted or null defaults to true on CubeMaster.
+        with_cube_ca_env:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Configure application CA environment defaults when CA baking is enabled.
+            False keeps CA baking without automatic runtime environment variables.
         writableLayerSize:
           type:
           - string
@@ -2391,11 +2476,23 @@ components:
       - memoryMB
       - state
       - envdVersion
+      - pausedRetentionSeconds
+      - expiresAt
       properties:
         alias:
           type:
           - string
           - 'null'
+        allowInternetAccess:
+          type:
+          - boolean
+          - 'null'
+          description: Persisted internet-access flag; absent when the spec was not read.
+        backend:
+          type:
+          - string
+          - 'null'
+          description: CoW storage backend (xfs | jfs | cubestor). Omitted when unreported.
         clientID:
           type: string
         cpuCount:
@@ -2415,9 +2512,28 @@ components:
         endAt:
           type: string
           format: date-time
-          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+          description: Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
+        endAtStatus:
+          type:
+          - string
+          - 'null'
+          description: '"deadline" | "never" | "unknown"; absent when the backend did not report it.'
         envdVersion:
           type: string
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: |-
+            When a paused sandbox will be deleted under its paused retention policy.
+            Always serialized (explicit `null` while running or when no paused
+            retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+        lifecycle:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/SandboxLifecycleConfig'
+            description: Persisted lifecycle config; absent when the spec was not read.
         memoryMB:
           type: integer
           format: int32
@@ -2426,6 +2542,32 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/HashMap'
+        network:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/SandboxNetworkConfigEcho'
+            description: |-
+              Persisted egress config; absent when the spec was not read or when it
+              carried only egress rules (rules never appear on the wire).
+        pauseRemoteStatus:
+          type:
+          - string
+          - 'null'
+          description: Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
+        pauseSnapshotID:
+          type:
+          - string
+          - 'null'
+          description: Active pause snapshot ID when the sandbox is paused.
+        pausedRetentionSeconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Optional paused-state retention period in seconds. Always serialized
+            (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+            the key on every `ListedSandbox` response.
         restartStatus:
           oneOf:
           - type: 'null'
@@ -2445,28 +2587,6 @@ components:
           - 'null'
           items:
             $ref: '#/components/schemas/SandboxVolumeMount'
-        allowInternetAccess:
-          type:
-          - boolean
-          - 'null'
-          description: Persisted internet-access flag; absent when the spec was not read.
-        endAtStatus:
-          type:
-          - string
-          - 'null'
-          description: '"deadline" | "never" | "unknown"; absent when the backend did not report it.'
-        lifecycle:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/SandboxLifecycleConfig'
-            description: Persisted lifecycle config; absent when the spec was not read.
-        network:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/SandboxNetworkConfigEcho'
-            description: |-
-              Persisted egress config; absent when the spec was not read or when it
-              carried only egress rules (rules never appear on the wire).
     LivenessHTTPGet:
       type: object
       required:
@@ -2578,13 +2698,22 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
+          description: CoW backend (xfs | jfs | cubestor). Omitted = inherit from the template, else xfs.
         cpu:
           type:
           - integer
           - 'null'
           format: int32
           description: Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+          minimum: 1
+        cpuCount:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            E2B SDK compatibility: optional requested CPU in whole vCPUs (e.g. 4 = 4000 millicores,
+            within template [cpu, maxCpu]). Validated against `cpu` when both are provided.
           minimum: 1
         distributionScope:
           type:
@@ -2630,6 +2759,16 @@ components:
           format: int32
           description: Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
           minimum: 1
+        memoryMB:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            E2B SDK compatibility: optional requested memory in MiB (alias for `memory`, within
+            template [memory, maxMemory], 128 MiB step). Validated against `memory` when both are
+            provided.
+          minimum: 1
         metadata:
           oneOf:
           - type: 'null'
@@ -2653,9 +2792,9 @@ components:
           - string
           - 'null'
           description: |-
-            Optional target rootfs size as a Kubernetes quantity string in 512Mi
-            steps, up to 1Pi (e.g. `"2560Mi"`, `"20Gi"`). Scale-up only against
-            the template or snapshot baseline; shrinking is rejected.
+            Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
+            Must be >= the template/snapshot baseline rootfs size (scale-up only), a multiple of 512Mi,
+            and at most 1Pi.
         secure:
           type:
           - boolean
@@ -2925,14 +3064,6 @@ components:
           - integer
           - 'null'
           format: int32
-          description: |-
-            Seconds of uninterrupted uptime after which the restart count is
-            reset. Zero or omitted uses the node default (600). The clock starts
-            when the current run starts being up -- on create, on a successful
-            restart, or on resume -- and a failed attempt does not restart it.
-            The reset is applied as soon as the window elapses; it does not wait
-            for the next exit, and it never revives a sandbox that already
-            reached maxRestarts.
     RestartStatus:
       type: object
       description: |-
@@ -3000,7 +3131,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
+          description: CoW backend (xfs | jfs | cubestor). Empty means Cubelet uses the snapshot catalog.
         snapshotID:
           type: string
     RollbackResponse:
@@ -3082,11 +3213,23 @@ components:
       - cpuCount
       - memoryMB
       - state
+      - pausedRetentionSeconds
+      - expiresAt
       properties:
         alias:
           type:
           - string
           - 'null'
+        allowInternetAccess:
+          type:
+          - boolean
+          - 'null'
+          description: Persisted internet-access flag; absent when the spec was not read.
+        backend:
+          type:
+          - string
+          - 'null'
+          description: CoW storage backend (xfs | jfs | cubestor). Omitted when unreported.
         clientID:
           type: string
         configuredQos:
@@ -3114,7 +3257,12 @@ components:
         endAt:
           type: string
           format: date-time
-          description: Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+          description: Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
+        endAtStatus:
+          type:
+          - string
+          - 'null'
+          description: '"deadline" | "never" | "unknown"; absent when the backend did not report it.'
         envdAccessToken:
           type:
           - string
@@ -3124,6 +3272,20 @@ components:
         errorReason:
           type: string
           description: Stored status or exit reason for the primary container. Omitted when unavailable.
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: |-
+            When a paused sandbox will be deleted under its paused retention policy.
+            Always serialized (explicit `null` while running or when no paused
+            retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+        lifecycle:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/SandboxLifecycleConfig'
+            description: Persisted lifecycle config; absent when the spec was not read.
         memoryMB:
           type: integer
           format: int32
@@ -3132,6 +3294,32 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/HashMap'
+        network:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/SandboxNetworkConfigEcho'
+            description: |-
+              Persisted egress config; absent when the spec was not read or when it
+              carried only egress rules (rules never appear on the wire).
+        pauseRemoteStatus:
+          type:
+          - string
+          - 'null'
+          description: Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
+        pauseSnapshotID:
+          type:
+          - string
+          - 'null'
+          description: Active pause snapshot ID when the sandbox is paused.
+        pausedRetentionSeconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Optional paused-state retention period in seconds. Always serialized
+            (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+            the key on every `SandboxDetail` response.
         restartStatus:
           oneOf:
           - type: 'null'
@@ -3151,39 +3339,15 @@ components:
           - 'null'
           items:
             $ref: '#/components/schemas/SandboxVolumeMount'
-        allowInternetAccess:
-          type:
-          - boolean
-          - 'null'
-          description: Persisted internet-access flag; absent when the spec was not read.
-        endAtStatus:
-          type:
-          - string
-          - 'null'
-          description: '"deadline" | "never" | "unknown"; absent when the backend did not report it.'
-        lifecycle:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/SandboxLifecycleConfig'
-            description: Persisted lifecycle config; absent when the spec was not read.
-        network:
-          oneOf:
-          - type: 'null'
-          - $ref: '#/components/schemas/SandboxNetworkConfigEcho'
-            description: |-
-              Persisted egress config; absent when the spec was not read or when it
-              carried only egress rules (rules never appear on the wire).
     SandboxLifecycleConfig:
       type: object
       description: |-
         Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
         see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
 
-        `on_timeout` decides what happens when the sandbox idle timer fires; the
-        historical default is "kill" (delete the sandbox) which matches today's
-        behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-        it tells the proxy/sidecar to wake a paused sandbox up automatically when
-        activity arrives, instead of returning an error.
+        `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+        the default) or "pause". With "pause", enabling `auto_resume` allows an
+        authorized incoming request to wake the sandbox.
       properties:
         autoResume:
           type: boolean
@@ -3309,7 +3473,6 @@ components:
               L7 egress rules. Accepts CubeSandbox's ordered rule array and E2B's
               host-keyed transform map for compatibility. Both are normalized to the
               ordered internal rule model.
-
     SandboxNetworkConfigEcho:
       type: object
       description: |-
@@ -3404,25 +3567,6 @@ components:
           type:
           - string
           - 'null'
-    AttachVolumeRequest:
-      type: object
-      description: |-
-        Request body for POST /sandboxes/{sandboxID}/volumes.
-
-        `path` is an absolute container path below `/`. `readOnly` defaults to false.
-      required:
-      - volumeID
-      - path
-      properties:
-        volumeID:
-          type: string
-          description: Existing plugin volume id.
-        path:
-          type: string
-          description: Absolute mount path inside the sandbox, below `/`.
-        readOnly:
-          type: boolean
-          description: Mount the volume read-only. Defaults to false.
     SetTimeoutRequest:
       type: object
       description: Request body for POST /sandboxes/{id}/timeout
@@ -3440,16 +3584,16 @@ components:
       - names
       - mode
       properties:
+        backend:
+          type:
+          - string
+          - 'null'
+          description: CoW backend that produced this snapshot (xfs | jfs | cubestor).
         expiresAt:
           type:
           - string
           - 'null'
           format: date-time
-        backend:
-          type:
-          - string
-          - 'null'
-          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
         mode:
           $ref: '#/components/schemas/SnapshotMode'
           description: Snapshot artifact mode. Always one of full | fs-only.
@@ -3473,17 +3617,17 @@ components:
       - status
       - mode
       properties:
-        expiresAt:
-          type:
-          - string
-          - 'null'
-          format: date-time
         backend:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+          description: CoW backend that produced this snapshot (xfs | jfs | cubestor).
         createdAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        expiresAt:
           type:
           - string
           - 'null'

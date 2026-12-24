@@ -14,14 +14,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 WORKTREE_ROOT="${REPO_ROOT}"
 
-VERSION="${VERSION:-v0.8.0}"
+VERSION="${VERSION:-v0.9.1}"
 IMAGE_TAG="${IMAGE_TAG:-${VERSION}}"
 REGISTRY="${REGISTRY:-cube-sandbox-int.tencentcloudcr.com/cube-sandbox}"
 # SOURCE_REF pins the CubeMaster / CubeAPI / CubeOps / pkgs/cubedb / CubeProxy /
-# CubeEgress / cube-lifecycle-manager / web / deploy/one-click/webui (and
+# CubeEgress / web / deploy/one-click/webui (and
 # cube-master / cubemastercli / cubelet / cube-shim sibling modules) source
 # tree used when building cube-master / cubemastercli / cubelet / cube-shim /
-# cube-api / cube-ops / cube-proxy / cube-egress / cube-lifecycle-manager /
+# cube-api / cube-ops / cube-proxy / cube-egress /
 # cube-webui from repository source, ensuring the delivered images match the
 # release tag rather than the current worktree. Set SOURCE_REF="" to build
 # from the current worktree.
@@ -37,12 +37,15 @@ CUBE_EGRESS_OPENRESTY_BASE_IMAGE="${CUBE_EGRESS_OPENRESTY_BASE_IMAGE:-cube-sandb
 # a reachable image (same knobs CI passes as OPENRESTY_BASE_IMAGE).
 CUBE_PROXY_BASE_IMAGE="${CUBE_PROXY_BASE_IMAGE:-openresty/openresty:1.21.4.1-6-alpine-fat}"
 OPENRESTY_BASE_IMAGE="${OPENRESTY_BASE_IMAGE:-${CUBE_PROXY_BASE_IMAGE}}"
-# Match CI release-docker-images.yml metadata build-args for cube-master / webui / LCM.
+# Match CI release-docker-images.yml metadata build-args for cube-master / webui.
 CUBE_COMMIT="${CUBE_COMMIT:-$(git -C "${WORKTREE_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)}"
 CUBE_BUILD_TIME="${CUBE_BUILD_TIME:-$(date -u +'%Y-%m-%dT%H:%M:%SZ')}"
 # Builder image for Cubelet/Dockerfile and CubeShim/Dockerfile
 # (CGO / cubecow / clang+bpf2go / Rust). Override for air-gapped builds.
 CUBE_BUILDER_IMAGE="${CUBE_BUILDER_IMAGE:-ghcr.io/tencentcloud/cubesandbox-builder:ubuntu2004}"
+# Base image for the JuiceFS volume controller (derived from the upstream
+# client image pinned in the chart's images.juicefs).
+JUICEFS_IMAGE="${JUICEFS_IMAGE:-${REGISTRY}/juicefs:ce-v1.4.2}"
 # Adjacent Dockerfile.dockerignore files require BuildKit.
 export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 
@@ -53,14 +56,14 @@ ONE_CLICK_ARCH="${ONE_CLICK_ARCH:-amd64}"
 # Explicit ONE_CLICK_URL / PVM_KERNEL_*_URL overrides still win.
 MIRROR="${MIRROR:-}"
 ONE_CLICK_ARTIFACT="${ONE_CLICK_ARTIFACT:-cube-sandbox-one-click-${VERSION}-${ONE_CLICK_ARCH}.tar.gz}"
-PVM_KERNEL_RPM_ARTIFACT="${PVM_KERNEL_RPM_ARTIFACT:-kernel-core-6.6.117-45.16.cubesandbox.oc9.x86_64.rpm}"
+PVM_KERNEL_RPM_ARTIFACT="${PVM_KERNEL_RPM_ARTIFACT:-kernel-core-6.6.117-45.20.cubesandbox.oc9.x86_64.rpm}"
 # Empty companion names are derived from PVM_KERNEL_RPM_ARTIFACT so overriding
 # only the kernel-core filename cannot leave the other four packages behind.
 PVM_KERNEL_META_RPM_ARTIFACT="${PVM_KERNEL_META_RPM_ARTIFACT:-}"
 PVM_KERNEL_MODULES_RPM_ARTIFACT="${PVM_KERNEL_MODULES_RPM_ARTIFACT:-}"
 PVM_KERNEL_DEVEL_RPM_ARTIFACT="${PVM_KERNEL_DEVEL_RPM_ARTIFACT:-}"
 PVM_KERNEL_HEADERS_RPM_ARTIFACT="${PVM_KERNEL_HEADERS_RPM_ARTIFACT:-}"
-PVM_KERNEL_DEB_ARTIFACT="${PVM_KERNEL_DEB_ARTIFACT:-linux-image-6.6.117-opencloudos9.cubesandbox.pvm.host-gbc75224fca7e_6.6.117-gbc75224fca7e-1_amd64.deb}"
+PVM_KERNEL_DEB_ARTIFACT="${PVM_KERNEL_DEB_ARTIFACT:-linux-image-6.6.117-opencloudos9.cubesandbox.pvm.host-gbcbb3eb62d58_6.6.117-gbcbb3eb62d58-1_amd64.deb}"
 case "${MIRROR}" in
   cn|CN|cnb|CNB)
     RELEASE_DOWNLOAD_BASE="https://cnb.cool/CubeSandbox/CubeSandbox/-/releases/download/${VERSION}"
@@ -105,16 +108,16 @@ DOWNLOAD_CONNECT_TIMEOUT="${DOWNLOAD_CONNECT_TIMEOUT:-20}"
 
 ALL_IMAGES=(
   cube-master
+  cube-volume-juicefs-controller
   cube-templatecenter
   cube-api
   cube-ops
   cube-ops-agent
   cubemastercli
   cube-proxy
-  cube-lifecycle-manager
   cube-egress
   cube-egress-net
-  cube-s3lvol
+  cubestord
   cube-webui
   cube-observability
   cubelet
@@ -135,6 +138,7 @@ PACKAGE_IMAGES=()
 # Images that read source trees under REPO_ROOT (worktree or SOURCE_REF export).
 SOURCE_IMAGES=(
   cube-master
+  cube-volume-juicefs-controller
   cube-templatecenter
   cubemastercli
   cubelet
@@ -144,10 +148,9 @@ SOURCE_IMAGES=(
   cube-ops
   cube-ops-agent
   cube-proxy
-  cube-lifecycle-manager
   cube-egress
   cube-egress-net
-  cube-s3lvol
+  cubestord
   cube-webui
 )
 
@@ -276,9 +279,9 @@ Examples:
   SOURCE_REF="" IMAGE_TAG=dev $0 cube-shim
   CUBE_KERNEL_VMLINUX=/path/vmlinux CUBE_KERNEL_PVM_VMLINUX=/path/vmlinux-pvm \\
     IMAGE_TAG=dev $0 cube-kernel
-  IMAGE_TAG=v0.8.0 $0 cube-kernel
+  IMAGE_TAG=v0.9.1 $0 cube-kernel
   CUBE_GUEST_IMAGE_DIR=/path/to/cube-image IMAGE_TAG=dev $0 cube-guest
-  IMAGE_TAG=v0.8.0 $0 cube-guest
+  IMAGE_TAG=v0.9.1 $0 cube-guest
   SOURCE_REF="" IMAGE_TAG=dev $0 cube-api
   SOURCE_REF="" IMAGE_TAG=dev $0 cube-ops
 
@@ -452,10 +455,10 @@ ensure_source_tree() {
   SOURCE_READY=1
 
   # When SOURCE_REF is set (default: ${VERSION}), export the CubeMaster / CubeAPI /
-  # CubeOps / pkgs/cubedb / CubeProxy / CubeEgress / cube-lifecycle-manager / web /
+  # CubeOps / pkgs/cubedb / CubeProxy / CubeEgress / web /
   # deploy/one-click/webui trees at that ref into ${SOURCE_TREE_DIR} and point
   # REPO_ROOT there. This ensures cube-master, cubemastercli, cubelet, cube-api,
-  # cube-ops, cube-proxy, cube-egress, cube-lifecycle-manager, cube-webui and
+  # cube-ops, cube-proxy, cube-egress, cube-webui and
   # related contexts are compiled from the release-tag source, not from whatever
   # happens to be in the current worktree (which may be ahead of the tag).
   if [[ -z "${SOURCE_REF}" ]]; then
@@ -470,7 +473,7 @@ ensure_source_tree() {
   SOURCE_REF_SHA="$(git -C "${WORKTREE_ROOT}" rev-parse "${SOURCE_REF}^{commit}")"
   SOURCE_TREE_STAMP="${SOURCE_TREE_DIR}/.exported-sha"
   # Probe cubelog only when a consumer image is selected. cube-api / cube-proxy /
-  # cube-webui / cube-egress / cube-s3lvol / cube-lifecycle-manager never export it, so a
+  # cube-webui / cube-egress never export it, so a
   # SOURCE_REF that predates both pkgs/CubeLog and cubelog must still be able to
   # build those images (same reason CubeOps is gated below).
   CUBELOG_SRC=""
@@ -491,13 +494,6 @@ ensure_source_tree() {
      || should_build cube-ops || should_build cube-templatecenter; then
     BLOBSTORE_SRC="$(blobstore_module_at_ref "${SOURCE_REF_SHA}" || true)"
   fi
-  PROTO_SRC=""
-  if should_build cube-master || should_build cubemastercli \
-     || should_build cube-templatecenter; then
-    if git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:pkgs/proto/go.mod" 2>/dev/null; then
-      PROTO_SRC="pkgs/proto"
-    fi
-  fi
   # CubeOps is post-v0.5.1; only export when building cube-ops so older release
   # tags still work for cube-api / cube-proxy / webui / etc. cube-master /
   # cubemastercli need ${CUBELOG_SRC} / ${CUBEDB_SRC} / Cubelet; cubemastercli also needs
@@ -506,13 +502,13 @@ ensure_source_tree() {
   # deploy/scripts for volume-deps. cubelet needs Cubelet / CubeNet / ${CUBELOG_SRC} /
   # cubecow / deploy scripts + volume plugin examples.
   # cube-shim needs CubeShim / hypervisor / config-cube.toml + entrypoint.
-  SOURCE_EXPORT_SET="CubeMaster CubeAPI CubeProxy CubeEgress cube-lifecycle-manager web deploy/one-click/webui"
-  if should_build cube-s3lvol; then
-    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeS3lvol deploy/kubernetes/images/scripts deploy/kubernetes/images/cube-s3lvol"
+  SOURCE_EXPORT_SET="CubeMaster CubeAPI CubeProxy CubeEgress web deploy/one-click/webui"
+  if should_build cubestord; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubestor deploy/one-click/cubestord deploy/one-click/scripts/common/cubestor_quota.sh"
   fi
   if should_build cube-master || should_build cubemastercli \
      || should_build cube-templatecenter; then
-    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBELOG_SRC} ${CUBEDB_SRC} Cubelet ${PROTO_SRC}"
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${CUBELOG_SRC} ${CUBEDB_SRC} Cubelet"
   fi
   if should_build cube-templatecenter; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} CubeTemplateCenter"
@@ -526,14 +522,33 @@ ensure_source_tree() {
   if should_build cube-master; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} deploy/scripts examples/volume/cos examples/volume/s3"
   fi
-  if should_build cubelet; then
-    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3"
-    for module in pkgs/proto pkgs/sandboxrestart pkgs/snapshotmode; do
-      if [[ " ${SOURCE_EXPORT_SET} " != *" ${module} "* ]] && git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:${module}/go.mod" 2>/dev/null; then
-        SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} ${module}"
-      fi
-    done
+  if should_build cube-volume-juicefs-controller; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} examples/volume/juicefs/controller"
   fi
+  if should_build cubelet; then
+    SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} Cubelet CubeNet ${CUBELOG_SRC} cubecow deploy/scripts deploy/kubernetes/images/scripts examples/volume/cos examples/volume/s3 examples/volume/juicefs"
+  fi
+  # Match the sibling modules copied by the selected Dockerfiles. Probe the
+  # pinned ref, not the worktree: older releases predate some of these modules.
+  local -a modules=()
+  if should_build cube-master || should_build cubemastercli \
+     || should_build cube-templatecenter || should_build cubelet \
+     || should_build cube-volume-juicefs-controller; then
+    modules+=(proto sandboxrestart snapshotmode kernelcmdline telemetry)
+  fi
+  if should_build cube-master || should_build cubemastercli \
+     || should_build cube-templatecenter || should_build cube-ops; then
+    modules+=(redisx)
+  fi
+  if should_build cubemastercli || should_build cubelet || should_build cube-ops; then
+    modules+=(globalegress)
+  fi
+  local module
+  for module in "${modules[@]}"; do
+    if git -C "${WORKTREE_ROOT}" cat-file -e "${SOURCE_REF_SHA}:pkgs/${module}/go.mod" 2>/dev/null; then
+      SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} pkgs/${module}"
+    fi
+  done
   if should_build cube-node-operator; then
     SOURCE_EXPORT_SET="${SOURCE_EXPORT_SET} deploy/kubernetes/operator"
   fi
@@ -661,8 +676,6 @@ copy_cube_proxy_component_context() {
   [[ -f "${src}/nginx.conf" ]] || fail "missing CubeProxy nginx.conf"
   [[ -d "${src}/conf/includes" ]] || fail "missing CubeProxy conf/includes"
 
-  # Auto-pause/resume moved out of cube-proxy-sidecar into the standalone
-  # cube-lifecycle-manager image. cube-proxy is nginx/OpenResty only.
   cp -a "${src}/lua" "${ctx}/lua"
   mkdir -p "${ctx}/conf"
   cp -a "${src}/conf/includes" "${ctx}/conf/includes"
@@ -670,17 +683,6 @@ copy_cube_proxy_component_context() {
   cp "${src}/rotate_nginx_log.sh" "${ctx}/rotate_nginx_log.sh"
   cp "${src}/root" "${ctx}/root"
   cp "${src}/start.sh" "${ctx}/start.sh"
-}
-
-build_cube_lifecycle_manager_image() {
-  local src="${REPO_ROOT}/cube-lifecycle-manager"
-  [[ -f "${src}/Dockerfile" ]] || fail "missing cube-lifecycle-manager Dockerfile"
-  [[ -f "${src}/go.mod" ]] || fail "missing cube-lifecycle-manager go.mod"
-  build_image cube-lifecycle-manager "${src}" "${src}/Dockerfile" \
-    --build-arg "CUBE_VERSION=${IMAGE_TAG}" \
-    --build-arg "CUBE_COMMIT=${CUBE_COMMIT}" \
-    --build-arg "CUBE_BUILD_TIME=${CUBE_BUILD_TIME}"
-  record_built cube-lifecycle-manager
 }
 
 build_cube_observability_image() {
@@ -774,6 +776,19 @@ build_cube_api_image() {
   record_built cube-api
 }
 
+# JuiceFS volume controller: context=., file=examples/volume/juicefs/controller/Dockerfile.
+# Derived from JUICEFS_IMAGE; the Go bridge is compiled in the builder stage.
+build_cube_volume_juicefs_controller_image() {
+  local dockerfile="${REPO_ROOT}/examples/volume/juicefs/controller/Dockerfile"
+  [[ -f "${dockerfile}" ]] || fail "missing ${dockerfile}"
+  [[ -f "${REPO_ROOT}/examples/volume/juicefs/controller/go.mod" ]] \
+    || fail "missing JuiceFS controller go.mod in ${REPO_ROOT}"
+  [[ -d "${REPO_ROOT}/pkgs/proto" ]] || fail "missing pkgs/proto module in ${REPO_ROOT}"
+  build_image cube-volume-juicefs-controller "${REPO_ROOT}" "${dockerfile}" \
+    --build-arg "JUICEFS_IMAGE=${JUICEFS_IMAGE}"
+  record_built cube-volume-juicefs-controller
+}
+
 # Same as .github/workflows/release-docker-images.yml for component "cube-master":
 # context=., file=CubeMaster/docker/Dockerfile, CUBE_VERSION / CUBE_COMMIT / CUBE_BUILD_TIME.
 build_cube_master_image() {
@@ -855,6 +870,12 @@ build_cubelet_image() {
     || fail "missing examples/volume/s3 Go module in ${REPO_ROOT}"
   [[ -f "${REPO_ROOT}/examples/volume/s3/cmd/cube-volume-s3/main.go" ]] \
     || fail "missing examples/volume/s3/cmd/cube-volume-s3/main.go in ${REPO_ROOT}"
+  [[ -f "${REPO_ROOT}/examples/volume/juicefs/cube-volume-juicefs.sh" ]] \
+    || fail "missing examples/volume/juicefs/cube-volume-juicefs.sh in ${REPO_ROOT}"
+  [[ -f "${REPO_ROOT}/examples/volume/juicefs/volume-juicefs.conf.example" ]] \
+    || fail "missing examples/volume/juicefs/volume-juicefs.conf.example in ${REPO_ROOT}"
+  [[ -f "${REPO_ROOT}/examples/volume/juicefs/LICENSE.juicefs" ]] \
+    || fail "missing examples/volume/juicefs/LICENSE.juicefs in ${REPO_ROOT}"
   build_image cubelet "${REPO_ROOT}" "${REPO_ROOT}/Cubelet/Dockerfile" \
     --build-arg "CUBE_BUILDER_IMAGE=${CUBE_BUILDER_IMAGE}" \
     --build-arg "CUBE_VERSION=${IMAGE_TAG}" \
@@ -964,20 +985,19 @@ EOF
   build_image cube-node "${ctx}" "${dockerfile}"
 }
 
-# Same as .github/workflows/release-docker-images.yml for component "cube-s3lvol":
-# context=., file=deploy/kubernetes/images/cube-s3lvol/Dockerfile, CUBE_BUILDER_IMAGE.
-build_cube_s3lvol_image() {
-  [[ -f "${SCRIPT_DIR}/cube-s3lvol/Dockerfile" ]] \
-    || fail "missing deploy/kubernetes/images/cube-s3lvol/Dockerfile"
-  [[ -d "${REPO_ROOT}/CubeS3lvol" ]] || fail "missing CubeS3lvol tree in ${REPO_ROOT}"
-  [[ -f "${REPO_ROOT}/CubeS3lvol/make_release.sh" ]] \
-    || fail "missing CubeS3lvol/make_release.sh in ${REPO_ROOT}"
-  [[ -f "${REPO_ROOT}/deploy/kubernetes/images/scripts/cube-s3lvol-entrypoint.sh" ]] \
-    || fail "missing cube-s3lvol-entrypoint.sh in ${REPO_ROOT}"
-  build_image cube-s3lvol "${REPO_ROOT}" \
+# Same as .github/workflows/release-docker-images.yml for component "cubestord":
+# context=., file=deploy/one-click/cubestord/Dockerfile, CUBE_VERSION / CUBE_COMMIT / CUBE_BUILD_TIME.
+build_cubestord_image() {
+  local dockerfile="${REPO_ROOT}/deploy/one-click/cubestord/Dockerfile"
+  [[ -f "${dockerfile}" ]] \
+    || fail "missing deploy/one-click/cubestord/Dockerfile"
+  [[ -d "${REPO_ROOT}/Cubestor" ]] || fail "missing Cubestor tree in ${REPO_ROOT}"
+  build_image cubestord "${REPO_ROOT}" "${dockerfile}" \
     --build-arg "CUBE_BUILDER_IMAGE=${CUBE_BUILDER_IMAGE}" \
-    --build-arg "CUBE_VERSION=${IMAGE_TAG}"
-  record_built cube-s3lvol
+    --build-arg "CUBE_VERSION=${IMAGE_TAG}" \
+    --build-arg "CUBE_COMMIT=${CUBE_COMMIT}" \
+    --build-arg "CUBE_BUILD_TIME=${CUBE_BUILD_TIME}"
+  record_built cubestord
 }
 
 copy_cube_egress_net_context() {
@@ -1310,11 +1330,6 @@ run_selected_builds() {
     build_cube_proxy_image "${ctx}"
   fi
 
-  if should_build cube-lifecycle-manager; then
-    ensure_source_tree
-    build_cube_lifecycle_manager_image
-  fi
-
   if should_build cube-egress; then
     ensure_source_tree
     build_cube_egress_openresty_base_image
@@ -1329,14 +1344,19 @@ run_selected_builds() {
     record_built cube-egress-net
   fi
 
-  if should_build cube-s3lvol; then
+  if should_build cubestord; then
     ensure_source_tree
-    build_cube_s3lvol_image
+    build_cubestord_image
   fi
 
   if should_build cube-webui; then
     ensure_source_tree
     build_cube_webui_image
+  fi
+
+  if should_build cube-volume-juicefs-controller; then
+    ensure_source_tree
+    build_cube_volume_juicefs_controller_image
   fi
 
   if should_build cube-observability; then
@@ -1369,7 +1389,7 @@ run_selected_builds() {
 
   if should_build cube-node-init; then
     ctx="$(prepare_context cube-node-init)"
-    copy_scripts "${ctx}" cube-node-init.sh wait-pvm-host.sh node-prep-lib.sh
+    copy_scripts "${ctx}" cube-node-init.sh wait-pvm-host.sh node-prep-lib.sh prepare-shared-mounts.sh
     build_image cube-node-init "${ctx}"
     record_built cube-node-init
   fi

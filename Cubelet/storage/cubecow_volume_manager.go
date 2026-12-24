@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
@@ -132,12 +131,8 @@ var _ cow.Store = (*XfsCow)(nil)
 
 var initDefaultMediumDevice = initExt4BlockDevice
 
-func (m *XfsCow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, sizeBytes uint64) (*cowVolume, error) {
-	name := fmt.Sprintf("sb-%s-%s", sandboxID, volumeName)
-	return m.createInitializedVolume(ctx, name, sizeBytes)
-}
-
-func (m *XfsCow) createInitializedVolume(ctx context.Context, name string, sizeBytes uint64) (*cowVolume, error) {
+func (m *XfsCow) CreateDefaultMediumVolume(ctx context.Context, sandboxID, volumeName string, gen uint32, sizeBytes uint64) (*cowVolume, error) {
+	name := defaultMediumVolumeName(sandboxID, volumeName, gen)
 	devPath, created, err := m.createOrResolveVolumePath(ctx, name, sizeBytes)
 	if err != nil {
 		return nil, err
@@ -147,6 +142,7 @@ func (m *XfsCow) createInitializedVolume(ctx context.Context, name string, sizeB
 			return nil, err
 		}
 	}
+	// Gen is rollback lineage, so only the name carries gen.
 	return newCowVolume(name, cowKindVolume, 0, devPath), nil
 }
 
@@ -366,35 +362,6 @@ func (m *XfsCow) CommitTemplateMemory(ctx context.Context, sourceName, templateI
 		return nil, sizeErr
 	}
 	return newCowVolumeWithSize(snapshotName, cowKindSnapshot, 0, devPath, actual), nil
-}
-
-// CloneSandboxMemory is kept on the Store interface. XFS restore no
-// longer calls it (see prefetchRestoreMemoryVolURL); S3 pause resume
-// still does via S3Cow.
-func (m *XfsCow) CloneSandboxMemory(ctx context.Context, sandboxID, sourceName string) (*cowVolume, error) {
-	return cloneSandboxMemory(ctx, m, sandboxID, sourceName)
-}
-
-type sandboxMemoryCloner interface {
-	createOrResolveVolumeFromSnapshot(ctx context.Context, sourceSnapshot, volumeName string) (string, error)
-	ResolveDevPath(ctx context.Context, name, kind string) (string, error)
-}
-
-func cloneSandboxMemory(ctx context.Context, m sandboxMemoryCloner, sandboxID, sourceName string) (*cowVolume, error) {
-	sandboxID = strings.TrimSpace(sandboxID)
-	sourceName = strings.TrimSpace(sourceName)
-	if sandboxID == "" || sourceName == "" {
-		return nil, fmt.Errorf("sandbox id and source memory name are required")
-	}
-	volumeName := SandboxMemoryName(sandboxID)
-	devPath, err := m.createOrResolveVolumeFromSnapshot(ctx, sourceName, volumeName)
-	if err != nil {
-		return nil, err
-	}
-	if resolved, err := m.ResolveDevPath(ctx, volumeName, cowKindVolume); err == nil && resolved != "" {
-		devPath = resolved
-	}
-	return newCowVolume(volumeName, cowKindVolume, 0, devPath), nil
 }
 
 func (m *XfsCow) createOrResolveVolumeFromSnapshot(ctx context.Context, sourceSnapshot, volumeName string) (string, error) {

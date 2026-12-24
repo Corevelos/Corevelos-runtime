@@ -98,17 +98,27 @@ func TestUpdateResumeSuccessEmitsSiblingStagesWithRealWorker(t *testing.T) {
 		cleanupCalls++
 	}
 	t.Cleanup(func() { cleanupPausePackageAfterResume = oldCleanup })
-	patches.ApplyFunc(pausesnap.Delete, func(ctx context.Context, snapshotID string) error {
+	patches.ApplyFuncReturn(pausesnap.BeginResume, "reserved", nil)
+	var finalizeSpanID string
+	patches.ApplyFunc(pausesnap.FinishResume, func(ctx context.Context, id, snap, marker string) error {
+		if id != sandboxID || snap != "snap-r1" || marker != "reserved" {
+			t.Fatal("wrong resume reservation")
+		}
+		finalizeSpanID = traceSpanID(ctx)
 		return nil
 	})
 
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP + ":50051" })
 
 	var createCtx context.Context
-	patches.ApplyFunc(cubelet.Create, func(ctx context.Context, ep string,
-		req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
+	patches.ApplyFunc(cubelet.CreatePrepared, func(ctx context.Context, ep string,
+		req *cubebox.RunCubeSandboxRequest, reserve func() error) (*cubebox.RunCubeSandboxResponse, error) {
+		if err := reserve(); err != nil {
+			return nil, err
+		}
 		createCtx = ctx
 		return &cubebox.RunCubeSandboxResponse{
+			RequestID: req.RequestID,
 			SandboxID: sandboxID,
 			SandboxIP: "10.0.0.9",
 			Ret:       &cubeleterrorcode.Ret{RetCode: cubeleterrorcode.ErrorCode_Success},
@@ -121,13 +131,7 @@ func TestUpdateResumeSuccessEmitsSiblingStagesWithRealWorker(t *testing.T) {
 		return &restoreplace.Placement{NodeID: "node-a", NodeIP: "127.0.0.1"}, nil
 	}
 
-	var hookSpanID string
-	RegisterAfterUpdateSandboxSuccessHook(func(ctx context.Context, id, instanceType, action, requestID string) {
-		hookSpanID = traceSpanID(ctx)
-	})
-	t.Cleanup(ResetAfterUpdateSandboxSuccessHooks)
-
-	provider := &captureCtxTimeoutProvider{}
+	provider := &captureCtxTimeoutProvider{mockTimeoutProvider: mockTimeoutProvider{returnDeadlines: map[string]DeadlineInfo{sandboxID: {Found: true, TimeoutSeconds: types.TimeoutPtr(60)}}}}
 	SetTimeoutProvider(provider)
 	t.Cleanup(func() { SetTimeoutProvider(nil) })
 
@@ -173,8 +177,8 @@ func TestUpdateResumeSuccessEmitsSiblingStagesWithRealWorker(t *testing.T) {
 	}
 
 	finalize := spansNamed(spans, telemetry.SpanSandboxResumeFinalize)[0]
-	if got := finalize.SpanContext().SpanID().String(); got != hookSpanID {
-		t.Fatalf("success hook must run under the finalize stage: hook span=%s finalize=%s", hookSpanID, got)
+	if got := finalize.SpanContext().SpanID().String(); got != finalizeSpanID {
+		t.Fatalf("binding finalization span=%s, want %s", finalizeSpanID, got)
 	}
 	if provider.lastCtx == nil {
 		t.Fatal("timeout must be published")
@@ -348,11 +352,39 @@ func TestUpdateResumeFailureTracesOnlyPrepareStage(t *testing.T) {
 	}
 }
 
+func TestStartUpdateStagesUnknownActionNoEmptySpan(t *testing.T) {
+	rec, flush := installQueueSpanRecorder(t)
+
+	rootCtx, root := telemetry.Start(context.Background(), "test.root")
+	stages, sctx := startUpdateTrace(rootCtx, &types.UpdateRequest{
+		RequestID: "req-unknown",
+		SandboxID: "sb-unknown",
+		Action:    "unknown_action",
+	})
+	if stages != nil {
+		t.Fatalf("expected nil stages for unknown action, got %+v", stages)
+	}
+	if sctx != rootCtx {
+		t.Fatalf("expected rootCtx unchanged for unknown action")
+	}
+	var rsp *types.Res
+	stages.finish(&rsp)
+	root.End()
+	flush()
+
+	for _, sp := range rec.snapshot() {
+		if sp.Name() == "" {
+			t.Fatalf("unexpected empty-name span emitted for unknown action")
+		}
+	}
+}
+
 func traceSpanID(ctx context.Context) string {
 	return trace.SpanContextFromContext(ctx).SpanID().String()
 }
 
 type captureCtxTimeoutProvider struct {
+	mockTimeoutProvider
 	lastCtx context.Context
 }
 

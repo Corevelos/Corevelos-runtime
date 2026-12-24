@@ -6,19 +6,15 @@ Cubestor 是一个专为沙箱设计的跨机存储后端服务，通过分层�
 - **共享基线层（`share`）**：通过 JuiceFS 实现模板/快照的跨节点共享，对接远端共享存储；
   > Cubestor 支持各种类型的存储后端，包括文件系统/对象存储/块存储等等，可以通过 **C ABI `.so` 插件**或 **gRPC** 对接其他文件系统以及非文件系统的共享存储。
 
-::: warning 预览版
-Cubestor 跨机存储方案目前处于 Preview 预览阶段，配置项、部署脚本及插件接口在后续版本中仍可能调整。默认搭配控制节点内置 Redis 与 MinIO 仅适用于快速体验；生产环境请切换到高可用的元数据引擎与对象存储。
-:::
-
 **请注意**，如需使用 Cubestor 请在安装完成后详细阅读[配置说明](#配置说明)了解相关概念，以便针对系统存储情况进行配置。
 
-> - 性能基准见 [Cubestor 多节点性能基准测试报告](/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark)。
-> - Cubestor 跨机存储架构设计见 [Cubestor 跨机存储架构](/zh/architecture/cubestor-storage)。
+> - 性能基准见 [Cubestor 多节点性能基准测试报告](https://cubesandbox.com/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark)。
+> - Cubestor 跨机存储架构设计见 [Cubestor 跨机存储架构](../../architecture/cubestor-storage.md)。
 
 ## 前置条件
 
 - 内核要求：
-  - 依赖 nvme 模块或 nbd 模块；
+  - 依赖 `nvme-tcp`、`nbd` 或 `ublk_drv` 内核模块（取决于所选前端模式）；
   - 所有节点内核支持 FUSE；
 - 网络要求：所有节点可访问同一个元数据引擎与存储服务；
 
@@ -34,9 +30,15 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/check.sh dep
 
 ## one-click 安装部署
 
-默认 one-click 不会启用 Cubestor 存储方案，需要手动开启。
+全新安装默认已开启 Cubestor，安装完成后即可直接进行[节点检查与验证](#节点检查与验证)并使用 `--backend cubestor`（如需关闭，在安装前于 `.env` 设置 `ONE_CLICK_ENABLE_CUBESTOR=0`）。
 
-**应先在控制节点完成配置，然后再操作计算节点。**
+从 v0.8 升级默认保持关闭；如需开启，先在控制节点、再在每台计算节点执行：
+
+```bash
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
+```
+
+> 全新安装和 `enable.sh` 均会自动完成初始化与挂载；仅在需要手工分步操作或切换外部元数据/对象存储时参考下方步骤（先控制节点，再计算节点）。
 
 可以在安装前编辑 one-click 包中的 `.env`，也可以在安装完成后修改全局配置文件：
 
@@ -65,7 +67,7 @@ ONE_CLICK_ENABLE_CUBESTOR=1
 2. 在控制节点初始化 Cubestor 专用 JuiceFS 卷（**全集群只需执行一次**）：
 
 > 初始化默认使用控制节点上的 Redis 和 MinIO 作为元数据引擎和对象存储
-> 
+>
 > 如需生产使用请参考[更换元数据/对象存储](#更换元数据-对象存储)再执行 init.sh
 
 ```bash
@@ -139,6 +141,8 @@ cubemastercli tpl create-from-image \
 
 **控制节点和所有计算节点都要配置同一个 `CUBE_CUBESTOR_META_URL` 与 `CUBE_CUBESTOR_META_PASSWORD`**
 
+> Cubestor 使用的 JuiceFS 客户端与独立的 JuiceFS 存储后端是两个独立客户端。如果两者的元数据和数据需要相互独立，请勿将 `CUBE_CUBESTOR_META_URL` 与 `CUBE_JFS_META_URL` 配置为相同的元数据 URL；应分别使用不同的元数据库（或 Redis DB 编号）以及对象存储桶或前缀。
+
 ```bash
 CUBE_CUBESTOR_META_URL="mysql://user:@(10.0.0.20:3306)/cubestor"
 CUBE_CUBESTOR_META_PASSWORD="<password>"
@@ -168,15 +172,110 @@ CUBE_CUBESTOR_SECRET_KEY="<COS-SecretKey>"
 
 ## K8s 安装部署
 
-TODO
+请按 [Kubernetes Helm 安装](../kubernetes/install.md) 准备集群与 `runtime-values.yaml`。
+
+### 默认配置与开关
+
+新部署默认已开启 Cubestor，会自动创建专用元数据 Redis、格式化 Job 和各计算节点上的 `cube-cubestor`。如需关闭，在 `runtime-values.yaml` 中设置：
+
+```yaml
+cubeCubestor:
+  enabled: false
+```
+
+> 若从原本关闭 Cubestor 的旧集群升级，保持关闭请显式设置 `cubeCubestor.enabled: false`；如需开启，见[Kubernetes 升级 · 修改独立存储开关或配置](../kubernetes/upgrade.md#修改独立存储开关或配置)。
+
+### 验证部署
+
+1. 确认格式化 Job、元数据 Redis 以及逐节点 `cube-cubestor` / `cube-node` 均已就绪：
+
+```bash
+kubectl get job,statefulset,pod -n cube-system \
+  -l 'app.kubernetes.io/component in (cube-cubestor-format,cube-cubestor-redis,cube-cubestor,cube-node)'
+```
+
+2. 确认共享层已挂载且 `cubelet` 能连通 `cubestord`：
+
+```bash
+kubectl exec -n cube-system <cube-node-pod> -c cubelet -- \
+  sh -ec 'findmnt -T /data/cubelet/storage/cubestor/share && cubestorcli -c /etc/cubestor/cubestor.conf devices'
+```
+
+`findmnt` 应显示 `fuse.juicefs`。随后通过 `cubemastercli` 创建模板时指定 `--backend cubestor` 即可使用：
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- sh -lc '
+  cubemastercli --address "$CUBEMASTERCLI_ADDRESS" --port "$CUBEMASTERCLI_PORT" \
+    tpl create-from-image \
+    --image cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest \
+    --writable-layer-size 1G \
+    --expose-port 49999 \
+    --expose-port 49983 \
+    --probe 49999 \
+    --backend cubestor
+'
+```
+
+### 更换元数据引擎与对象存储（Kubernetes）
+
+默认使用内置的专用 Redis（`cube-cubestor-redis`）与内置 MinIO 的 `cubestor` 桶，适合体验。生产环境建议替换为外部高可用服务（两者可独立替换）。
+
+#### 使用外部对象存储
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-object \
+  --from-literal=access-key='<access-key>' \
+  --from-literal=secret-key='<secret-key>'
+```
+
+```yaml
+cubeCubestor:
+  enabled: true
+  storage:
+    type: s3
+    bucket: https://<bucket>-<appid>.cos.<region>.myqcloud.com/cubestor
+    existingSecret: cube-cubestor-object
+```
+
+#### 使用外部元数据引擎
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-meta \
+  --from-literal=meta-password='<meta-password>'
+```
+
+```yaml
+cubeCubestor:
+  enabled: true
+  metadata:
+    url: redis://redis.example.com:6379/0 # 设置 url 后自动跳过内置 Redis
+    existingSecret: cube-cubestor-meta
+    secretRevision: initial               # 轮换 Secret 后更新此值以滚动 cube-cubestor
+```
+
+> Cubestor 使用的 JuiceFS 客户端与独立的 `cubeJuiceFS` 客户端是两个独立客户端。如果两者的元数据和数据需要相互独立，请勿配置相同的 `metadata.url`；应分别使用不同的元数据库（或 Redis DB 编号）、对象存储桶或前缀以及宿主机目录，不可共用同一个 JuiceFS 卷。
+
+### 生产注意事项与排障
+
+- **本地盘配额**：默认 `cubeCubestor.localQuota: "1024G"`，要求宿主机 `/data/cubelet` 所在 XFS 文件系统以 `prjquota` 挂载（未挂载时自动跳过配额并打印告警，不影响启动；设为 `"0"` 可显式关闭）。
+- **文件描述符上限**：`cubestord` 与同 Pod 的 JuiceFS 客户端继承容器运行时的 `RLIMIT_NOFILE`。高密度节点请将 containerd / kubelet 默认 nofile 设为不少于 `524288`，避免打开大量 overlay 时报 `EMFILE`。
+- **前端与端口**：生产保持默认 `cubeCubestor.frontend.type: nvme`，或选用 `ublk`（基于 Linux `ublk_drv` + `io_uring` 与 `USER_RECOVERY`；注意 `ublk` 模式下 `cubestord` 需要 `privileged`/`SYS_ADMIN` 与宿主机 `/dev` 挂载）；`nbd` 不会在重启后自动重连。
+- **内存设备空闲缓存 TTL**：默认 `cubeCubestor.daemon.memoryDeviceIdleTTL: 60`（秒，`0` 等价于 `60`），控制无沙箱引用后 Cubelet 保留 Cubestor 内存块设备及只读 fd 的时长；同一热点快照存在超过 60 秒的间歇性重复恢复且节点资源充裕时，可适当调大以提高页缓存复用概率、减少重复挂载与冷读（详见下文[其他配置参数](#其他配置参数)）。
+- **修改内置 Redis 密码**：变更 `cubeCubestor.metadata.password` 会立即滚动专用 Redis，请在维护窗口排空计算节点后操作。
+- **首次格式化 Job 失败**：凭据或桶地址填错时，修正配置后删除失败的 Job 再重新执行 `helm upgrade`：
+  ```bash
+  kubectl -n cube-system delete job -l app.kubernetes.io/component=cube-cubestor-format
+  ```
+- **`prepare-cubestor` 预检失败**：确认计算节点具备 `nvme-tcp`（或 `nbd` / `ublk_drv`）内核模块，且 `hostPaths.dataCubelet`（默认 `/data/cubelet`）为 XFS 文件系统。
+
+更多可选调优项（回收水位、同步限速、日志目录等）见 Chart `values.yaml` 中的 `cubeCubestor` 注释。
 
 ## 配置说明
 
-cubestor 的所有配置位于 `/usr/local/services/cubetoolbox/.one-click.env`，修改之后重启 cubestor 和 cubelet 服务即可生效
+以下概念（目录分工、回收水位、限速与前端选择）同时适用于 one-click 与 Kubernetes 部署：
 
-```bash
-sudo systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet
-```
+- **one-click 部署**：在 `/usr/local/services/cubetoolbox/.one-click.env` 中修改 `CUBE_CUBESTOR_*`，执行 `sudo systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet` 生效。
+- **Kubernetes 部署**：在 Helm `runtime-values.yaml` 的 `cubeCubestor.*` 下配置对应字段，执行 `helm upgrade` 滚动生效。
 
 `CUBE_CUBESTOR_*` 配置参数众多，但大部分参数无需修改，只需关注以下几个关键配置
 
@@ -250,48 +349,60 @@ sudo mount -t xfs -o prjquota /dev/sdb1 /data
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `CUBE_CUBESTOR_FRONTEND` | `nvme` | 本地读写层的前端类型，支持 `nvme` / `nbd` |
+| `CUBE_CUBESTOR_FRONTEND` | `nvme` | 本地读写层的前端类型，支持 `nvme` / `nbd` / `ublk` |
 | `CUBE_CUBESTOR_NBDS_MAX` | `1000` | NBD 模式下的最大 `/dev/nbdN` 设备数量（首次加载 `nbd` 内核模块时生效） |
+| `CUBE_CUBESTOR_UBLK_PORT` | `10810` | `ublk` 模式下的本地回环控制端口 |
+| `CUBE_CUBESTOR_UBLKS_MAX` | `10240` | `ublk` 模式下的最大 `/dev/ublkbN` 设备数量（首次加载 `ublk_drv` 内核模块时生效） |
 | `CUBE_CUBESTOR_SYNC_IOPS` / `CUBE_CUBESTOR_SYNC_BANDWIDTH` | 不限 | 限制模板快照上传时的 IOPS 与带宽（如 `200M`） |
 | `CUBE_CUBESTOR_MAX_OPEN_FILES` | 不设置（沿用 `524288`） | `cubestord` 及其 JuiceFS 子进程的 fd soft limit，可设到内核上限 |
 | `CUBE_CUBESTOR_COMMAND_TIMEOUT_MS` | `30000`（30秒） | Cubelet 调用 `cubestorcli` 的超时（元数据类命令）|
 | `CUBE_CUBESTOR_SYNC_TIMEOUT_MS` | `300000`（5分钟） | 数据上传到共享层的超时时间 |
+| `CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL` | `60`（60秒） | 内存快照设备在无沙箱引用后的空闲保留时间（秒，`0` 表示使用默认值 `60`） |
 
-> cubestor 提供了两种前端模式：`nvme` 与 `nbd`，默认（推荐）使用 `nvme` 模式，因为 `nvme` 模式可以支持 cubestord 崩溃重启后自动重连，且无需配置数量上限。
+> 关于 `CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL`（Kubernetes 对应 `cubeCubestor.daemon.memoryDeviceIdleTTL`）：
 >
-> nbd 模式需要手动配置 `CUBE_CUBESTOR_NBDS_MAX` 最大 `/dev/nbdN` 设备数量。
+> - **作用**：基于 Cubestor 的内存快照在恢复/回滚时以块设备形式挂载。最后一个沙箱释放后，Cubelet 不会立即关闭设备，而是持有一个只读 fd（pin fd），避免因关闭最后一个句柄而立即丢弃设备页缓存；在超过该空闲时长仍无新沙箱复用时，才关闭 fd 并执行 `detach`，以便 `cubestord` 回收其本地文件。
+> - **何时适合调大**：如果同一热点模板/快照的恢复或回滚间隔经常超过 60 秒（例如几分钟触发一次的批任务或 Agent 会话），可在节点资源充足时适当调大（如 `300`～`1800`），以提高仍驻留内存的页缓存复用概率，减少重复 `attach` 和冷读（注：宿主机存在内存压力时，内核仍可能回收缓存页）。较长的 TTL 会延后本地文件回收，并让空闲设备更久地占用文件描述符和设备槽位；若节点模板种类多、本地盘空间紧张或 NBD 设备余量有限，建议保持默认或适当调小，调整时同步观察恢复延迟、本地磁盘余量、打开的 fd 数量与可用设备数。
+
+> cubestor 提供了三种前端模式：`nvme`、`nbd` 与 `ublk`。
+>
+> - `nvme` 模式（默认），支持 `cubestord` 崩溃重启后自动重连；
+> - `ublk` 模式，支持 `cubestord` 崩溃重启后自动重连，要求内核版本 >= 6.6 且加载 ublk 模块和 io_uring 模块，性能最好。
+> - `nbd` 模式，需要配置节点上限，不支持崩溃重启后自动重连。
 
 ## 节点变更
 
 ### 新增节点
 
-1. 按正常流程安装并加入新的 Cube 计算节点；
-2. 在新节点的 `.one-click.env` 中写入 `ONE_CLICK_ENABLE_CUBESTOR=1`
-3. 如果修改了元数据/后端存储等配置，需要同步集群一致的 `CUBE_CUBESTOR_*` 参数；
-4. 在新节点执行：
+新安装的计算节点默认会自动开启并挂载 Cubestor。在运行 `install-compute.sh` 前，将控制节点 `.one-click.env` 中的 `CUBE_CUBESTOR_META_PASSWORD`（以及集群使用的外部 `CUBE_CUBESTOR_*` 配置）写入新节点的 `.env` 即可。
+
+若该节点安装时关闭了 Cubestor，执行一次开启脚本即可（**不要再次执行 `init.sh`**）：
 
 ```bash
-sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
-
-> 新增节点只需执行 `mount.sh`，**不要再次执行 `init.sh`**。
 
 ### 升级 Cubestor
 
 执行 `./install.sh --mode=upgrade`（或计算节点 `./install-compute.sh --mode=upgrade`）时，若节点已启用 Cubestor，安装脚本会同步升级 `cubestorcli`、重新生成 `cubestor.conf`，并重启 `cube-sandbox-cubestor.service` 以切换到新版本 `cubestord` 容器镜像。
 
 - **NVMe 模式（`nvme`，默认）**：支持安全在线升级。`cubestord` 重启期间 Linux `nvme-tcp` 内核驱动会自动重连已有块设备，运行中的沙箱无需驱逐。
-- **NBD 模式（`nbd`）**：重启 `cubestord` 会断开当前活跃的 NBD 连接并中断运行中的沙箱，**升级前必须先按[节点相关操作](/zh/guide/node-operations)隔离节点并驱逐所有运行中的沙箱**。
+- **ublk 模式（`ublk`）**：支持基于 `USER_RECOVERY` 的在线恢复。`cubestord` 重启期间活跃的 `/dev/ublkbN` 设备进入静默等待，新进程接管后自动恢复 I/O。
+- **NBD 模式（`nbd`）**：重启 `cubestord` 会断开当前活跃的 NBD 连接并中断运行中的沙箱，**升级前必须先按[节点相关操作](../node-operations.md)隔离节点并驱逐所有运行中的沙箱**。
 
 ### 停用 / 删除节点
 
-先按[节点相关操作](/zh/guide/node-operations)隔离节点并清空该节点上的所有 Cubestor 沙箱，然后在待下线节点执行：
+先按[节点相关操作](../node-operations.md)隔离节点并清空该节点上的所有 Cubestor 沙箱，然后在待下线节点执行：
 
 ```bash
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh unmount
 ```
 
 该命令会关闭 Cubelet 的 Cubestor 开关、重启 Cubelet 并停止 `cube-sandbox-cubestor.service`，**不会删除本地或共享层中已有的数据**。确认节点清空后，再在控制节点执行 `cubeopscli node delete <node-id>`。
+
+### 节点故障与驱逐
+
+计算节点失联时，基于 Cubestor 且配置了自动重启的沙箱支持通过控制面驱逐到其他健康节点冷启动重建，详见[节点宕机处置](../node-operations.md#节点宕机处置)。
 
 
 ## 常见排障
@@ -310,7 +421,7 @@ docker logs cube-sandbox-cubestor-redis
 
 常见原因：
 
-- **`modprobe nvme-tcp` / `modprobe nbd` 失败**：宿主机内核缺少 `nvme-tcp` 或 `nbd` 模块。
+- **`modprobe nvme-tcp` / `modprobe nbd` / `modprobe ublk_drv` 失败**：宿主机内核缺少所选前端所需的内核模块。
 - **`Cubestor requires JuiceFS writeback disabled`**：`CUBE_CUBESTOR_MOUNT_OPTS` 误开了 `--writeback`，需保持 `--writeback=false`。
 - **JuiceFS 挂载失败**：检查 `/dev/fuse`、Docker 服务状态、以及各节点的 `CUBE_CUBESTOR_META_URL` / `CUBE_CUBESTOR_META_PASSWORD` / 对象存储凭证是否一致。
 - **`... is not a JuiceFS mount`**：`CUBE_CUBESTOR_SHARE_DIR` 已存在但已被占用或挂载点被覆盖，先 `mount.sh unmount` 再重试。

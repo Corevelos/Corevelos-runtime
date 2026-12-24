@@ -365,6 +365,8 @@ sudo rm -rf /usr/local/services/cubetoolbox
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID 和运行时文件目录 |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | 进程标准输出/错误日志目录 |
 
+节点本地出网配置只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。黑名单、运维放行和 DNS 学习开关（含升级保留与全新安装默认 `true`）见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
+
 ### 数据库与缓存
 
 | 变量 | 默认值 | 说明 |

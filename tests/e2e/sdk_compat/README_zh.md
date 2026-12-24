@@ -103,6 +103,22 @@ cubemastercli tpl create-from-image \
 可用 `SDK_E2E_MASK_HOST_TEMPLATE_IMAGE` 或 `CUBE_TEMPLATE_E2E_IMAGE` 覆盖镜像。
 整套 suite 的 preflight 仍需要一个已 READY 的 `CUBE_TEMPLATE_ID`。
 
+### 网络策略测试前提
+
+- 域名测试要求沙箱在默认拒绝出网时仍能通过 TCP/UDP 53 访问 DNS 服务器。
+  平台默认和自定义 IPv4 DNS 服务器都会自动获得
+  沙箱级 TCP/UDP 53 放行，但仍受全局策略约束。当
+  `common.dns_learn_server_ip_check_enabled` 开启时，DNS 学习还要求该静态
+  `(解析器, 53, UDP)` `/56` 放行；`/32` 放行只能恢复 UDP/53，不能授权学习。
+  详见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)。
+- 选择探测目标（包括域名解析出的 IP）时，避开节点本地 `operator_allow_out`
+  与已启用的 `global_deny_out` 网段，确保节点级策略不会改变预期的沙箱策略结果：
+  已启用的 `global_deny_out` 优先于沙箱放行，`operator_allow_out` 优先于沙箱拒绝。
+- IP 协议隔离测试在测试机上临时监听同一端口的 TCP 和 UDP，不使用 DNS 端口。
+  默认使用测试机的默认路由源地址，可用 `SDK_E2E_NODE_IP` 指定本机地址。
+  请确保对照沙箱能访问这些临时端口，且测试机能响应 ICMP 回显。
+  用例先验证连通性，再创建受限沙箱检查隔离，不修改全局策略。
+
 ## 快速开始
 
 ```bash
@@ -203,8 +219,7 @@ pytest --collect-only -q cases/lifecycle/test_pause_resume.py
 
 ### 平台生命周期测试
 
-自动 pause、auto-resume 和 auto-kill 依赖 CubeProxy、Redis、
-cube-lifecycle-manager、CubeMaster 和 Cubelet：
+目标节点应能观测沙箱业务入站流量并上报空闲超时；自动唤醒还需要通过 CubeProxy 访问沙箱。启用验收后，未观察到预期状态转换即为失败：
 
 ```bash
 export SDK_E2E_PLATFORM_LIFECYCLE=true
@@ -402,7 +417,6 @@ cp env.example .env
 - `SDK_E2E_PLATFORM_LIFECYCLE_IDLE_TIMEOUT`：平台空闲超时，默认 `30` 秒；
 - `SDK_E2E_PLATFORM_LIFECYCLE_WAIT_MARGIN`：额外等待时间，默认 `20` 秒；
 - `SDK_E2E_PLATFORM_LIFECYCLE_POLL_TIMEOUT`：轮询窗口，默认 `45` 秒；
-- `CUBE_PROXY_ADMIN_PORT`：CubeProxy admin 端口，默认 `8082`；
 - `SDK_E2E_MCP_TEMPLATE_ID`：`cases/mcp` 使用的模板 ID 或别名，基于
   `examples/mcp-gateway/template/Dockerfile` 构建，默认 `mcp-gateway`。该模板不存在时跳过
   `cases/mcp`；
@@ -426,6 +440,9 @@ cp env.example .env
   `/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-s3`）和
   `SDK_E2E_VOLUME_BASE_DIR`（默认 `/data/cube-shared/volume`）覆盖 Cubelet
   systemd 单元、插件二进制和卷挂载根目录；
+  如果 Cubelet 的 `state` 目录不是 `/data/cubelet/state`，请将
+  `SDK_E2E_CUBELET_STATE_DIR` 设为实际目录。模拟重启时，用例在 Cubelet 的挂载
+  命名空间内临时覆盖该目录的 `.boot_id`，保留仍在运行的任务。
 - `SDK_E2E_RESTART_POLICY_WAIT`：每次等待重启状态变化的秒数，默认 `300`。
   用例随 `--run-e2e` 执行。模板需暴露 envd 49983，guest 里 root 可以写
   `/proc/sysrq-trigger`。
@@ -441,7 +458,7 @@ pytest --run-e2e -vv cases/lifecycle/test_auto_lifecycle.py
 ```
 
 该选项只保留 setup/call 失败的主 sandbox，便于通过 `info()`、CubeAPI、
-CubeProxy 和 lifecycle-manager 日志排查问题。以下情况仍会清理：
+CubeProxy、CubeMaster 和所属 Cubelet 日志排查问题。以下情况仍会清理：
 
 - 测试通过或被跳过；
 - 只有 teardown 阶段失败；
@@ -472,9 +489,6 @@ E2B 后端不会关闭 TLS 证书校验。自托管环境需要通过 `SSL_CERT_
 - CubeAPI `/health` 是否可访问；
 - 目标模板是否存在；
 - 模板状态是否为 ready-like：`ready`、`active` 或 `available`。
-
-启用平台生命周期时，如果设置了 `CUBE_PROXY_NODE_IP`，还会检查
-CubeProxy admin heartbeat。
 
 ## 报告和 Trace
 
@@ -585,8 +599,8 @@ Capability marker：
   `lifecycle` 等 sandbox 创建参数；
 - `@pytest.mark.sandbox_template_id("tpl-...")`：为单个用例或模块级用例集
   覆盖模板 ID；未设置时使用 `CUBE_TEMPLATE_ID` 或 `--cube-template-id`；
-- `@pytest.mark.requires_cubeproxy`：依赖 CubeProxy/lifecycle-manager
-  协调，未设置 `SDK_E2E_PLATFORM_LIFECYCLE=true` 时跳过；
+- `@pytest.mark.requires_cubeproxy`：需要 CubeProxy 路由；
+- `@pytest.mark.platform_lifecycle`：空闲超时与流量唤醒用例，未设置 `SDK_E2E_PLATFORM_LIFECYCLE=true` 时跳过；
 - `@pytest.mark.volume`：Volume 用例，随 `--run-e2e` 执行；设置
   `SDK_E2E_VOLUME_PLUGIN=false` 时跳过；
 - `@pytest.mark.volume_api_only`：保留 `volume` capability 门控但无需执行已配置

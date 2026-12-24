@@ -123,7 +123,9 @@ func listSandbox(ctx context.Context, req *types.ListCubeSandboxReq, failOnCubel
 	}
 
 	enrichSandboxList(ctx, rsp.Data)
-	mergePauseBindings(ctx, req, rsp)
+	if !req.SkipPauseBindings {
+		mergePauseBindings(ctx, req, rsp)
+	}
 	enrichSandboxListEndAts(ctx, rsp.Data)
 	enrichSandboxListRestart(ctx, rsp.Data)
 	types.SortSandboxList(rsp.Data)
@@ -228,7 +230,7 @@ func applyPauseBindings(ctx context.Context, items []*types.SandboxBriefData, re
 		}
 		// CREATING / FAILED leave the shim running, so a row the scan missed
 		// is a sandbox that is gone. DELETE_FAILED has no shim either.
-		if !opts.appendMissing || !isShimlessPauseStatus(rec.Status) {
+		if !opts.appendMissing || !requiresBindingListRow(rec.Status) {
 			continue
 		}
 		spec := opts.specs[rec.SandboxID]
@@ -282,7 +284,7 @@ func missingShimlessBindingIDs(items []*types.SandboxBriefData, records []*pause
 	known := indexBriefs(items)
 	var ids []string
 	for _, rec := range records {
-		if rec == nil || rec.SandboxID == "" || !isShimlessPauseStatus(rec.Status) {
+		if rec == nil || rec.SandboxID == "" || !requiresBindingListRow(rec.Status) {
 			continue
 		}
 		if _, ok := known[rec.SandboxID]; !ok {
@@ -297,7 +299,7 @@ func applyPauseBinding(item *types.SandboxBriefData, rec *pausesnap.Record) {
 		return
 	}
 	item.PauseSnapshotID = rec.SnapshotID
-	item.RemoteStatus = rec.RemoteStatus
+	item.RemoteStatus = pausesnap.DerivedRemoteStatus(rec)
 	item.PauseStatus = strings.TrimSpace(rec.Status)
 	if strings.TrimSpace(item.Backend) == "" {
 		item.Backend = strings.TrimSpace(rec.Backend)

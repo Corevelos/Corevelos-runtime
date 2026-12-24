@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -209,6 +210,29 @@ func TestReplicaNodeSpanEndsOnJFSVariantValidationFailures(t *testing.T) {
 	}
 }
 
+func TestReplicaFanOutSpanEndsOnVariantLookupFailure(t *testing.T) {
+	newReplicaWriteTestDB(t)
+	rec, flush := installSpanRecorder(t)
+	ctx, parent := telemetry.Start(context.Background(), "test.root")
+	defer parent.End()
+
+	req := replicaReq()
+	req.Backend = "jfs"
+	req.Annotations = map[string]string{constants.CubeAnnotationsAppSnapshotCreate: "true"}
+	ctx, cancel := context.WithCancel(ctx)
+	cancel() // Fail the existing-variant lookup before any replica workers start.
+
+	_, err := createTemplateReplicasOnNodes(ctx, "tpl-1", req, nil, replicaRunOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("variant lookup error = %v, want context.Canceled", err)
+	}
+	flush()
+	span := spanNamed(t, rec, telemetry.SpanTemplateReplicate)
+	if span.Status().Code != codes.Error {
+		t.Errorf("replicate span status = %v, want Error", span.Status().Code)
+	}
+}
+
 func TestReplicaFanOutSpanFlagsPartialBusinessFailure(t *testing.T) {
 	rec, flush := installSpanRecorder(t)
 	patches := gomonkey.NewPatches()
@@ -253,5 +277,28 @@ func TestReplicaFanOutSpanFlagsPartialBusinessFailure(t *testing.T) {
 	}
 	if agg.SpanContext().TraceID() != rootSpan.SpanContext().TraceID() {
 		t.Error("aggregate span did not continue the caller trace")
+	}
+}
+
+func TestReplicaPassesTrustedCADefaultsForSnapshotInit(t *testing.T) {
+	p := gomonkey.NewPatches()
+	defer p.Reset()
+	p.ApplyFunc(sandbox.ConstructCubeletReq, func(context.Context, *sandboxtypes.CreateCubeSandboxReq) (*cubeboxv1.RunCubeSandboxRequest, error) {
+		return &cubeboxv1.RunCubeSandboxRequest{}, nil
+	})
+	p.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	called := false
+	p.ApplyFunc(cubelet.AppSnapshot, func(_ context.Context, _ string, req *cubeboxv1.AppSnapshotRequest) (*cubeboxv1.AppSnapshotResponse, error) {
+		called = true
+		if req.CreateRequest.Annotations[constants.CubeAnnotationRuntimeCAEnv] != `{"SSL_CERT_FILE":"/bundle"}` {
+			t.Fatal("lost trusted CA defaults before snapshot")
+		}
+		return okSnapshot(), nil
+	})
+	req := replicaReq()
+	req.Annotations = map[string]string{constants.CubeAnnotationRuntimeCAEnv: `{"SSL_CERT_FILE":"/bundle"}`}
+	result, _ := createReplicaOnNode(context.Background(), &node.Node{InsID: "n", IP: "127.0.0.1"}, "tpl-envd", req, replicaRunOptions{})
+	if !called || result.Status != ReplicaStatusReady {
+		t.Fatalf("replica=%+v called=%v", result, called)
 	}
 }

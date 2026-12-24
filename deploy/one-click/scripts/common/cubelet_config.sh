@@ -42,143 +42,6 @@ write_cubelet_cubeops_addr() {
   log "updated cubelet cubeops_addr=${addr}"
 }
 
-# Live [cow.s3] header: optional indent, then the table name. Comments and
-# in-line mentions do not count.
-cubelet_s3_header_re() {
-  printf '%s' '^[[:space:]]*\[plugins\."io\.cubelet\.internal\.v1\.storage"\.cow\.s3\]'
-}
-
-count_live_cubelet_s3_headers() {
-  grep -Ec "$(cubelet_s3_header_re)" "${1}" || true
-}
-
-# write_cubelet_s3lvol_enable CONFIG_PATH 0|1
-# Flip [cow.s3] enable from ONE_CLICK_ENABLE_S3LVOL. socket_path is left
-# alone when already set. If the section is missing, insert it after
-# cow.log / before images; if neither anchor exists, append at EOF.
-# Pre-scan live (uncommented) headers only: never insert when a real
-# [cow.s3] table already exists anywhere, so TOML does not gain a second table.
-write_cubelet_s3lvol_enable() {
-  local config_path="${1:-}"
-  local flag="${2:-}"
-  local enable_toml
-  local header='[plugins."io.cubelet.internal.v1.storage".cow.s3]'
-  local cow_log='[plugins."io.cubelet.internal.v1.storage".cow.log]'
-  local images='[plugins."io.cubelet.internal.v1.images"]'
-  local sock="/var/run/s3lvol.sock"
-  local tmp
-  local header_count
-  local enable_in_section=0
-  [[ -n "${config_path}" ]] || die "write_cubelet_s3lvol_enable requires a config path"
-  [[ -f "${config_path}" ]] || die "required file not found: ${config_path}"
-  case "${flag}" in
-    0) enable_toml="false" ;;
-    1) enable_toml="true" ;;
-    *) die "write_cubelet_s3lvol_enable requires 0 or 1 (got: '${flag}')" ;;
-  esac
-  tmp="$(mktemp "${config_path}.XXXXXX")"
-  if grep -Eq "$(cubelet_s3_header_re)" "${config_path}"; then
-    awk -v enable_toml="${enable_toml}" -v header="${header}" -v sock="${sock}" '
-      function is_table(line, name,    t) {
-        t = line
-        sub(/^[[:space:]]+/, "", t)
-        return index(t, name) == 1
-      }
-      function flush_s3() {
-        if (in_s3) {
-          if (!found_enable) {
-            print "    enable = " enable_toml
-          }
-          if (!found_socket) {
-            print "    socket_path = \"" sock "\""
-          }
-          in_s3 = 0
-        }
-      }
-      is_table($0, header) {
-        in_s3 = 1
-        print
-        next
-      }
-      in_s3 && /^[[:space:]]*\[/ {
-        flush_s3()
-      }
-      in_s3 && /^[[:space:]]*enable[[:space:]]*=/ {
-        print "    enable = " enable_toml
-        found_enable = 1
-        next
-      }
-      in_s3 && /^[[:space:]]*socket_path[[:space:]]*=/ {
-        found_socket = 1
-        print
-        next
-      }
-      { print }
-      END { flush_s3() }
-    ' "${config_path}" > "${tmp}"
-  else
-    awk -v enable_toml="${enable_toml}" -v header="${header}" \
-        -v cow_log="${cow_log}" -v images="${images}" -v sock="${sock}" '
-      function is_table(line, name,    t) {
-        t = line
-        sub(/^[[:space:]]+/, "", t)
-        return index(t, name) == 1
-      }
-      function emit_section() {
-        print "    " header
-        print "    enable = " enable_toml
-        print "    socket_path = \"" sock "\""
-        print ""
-        inserted = 1
-      }
-      is_table($0, cow_log) {
-        in_log = 1
-        print
-        next
-      }
-      in_log && /^[[:space:]]*\[/ {
-        in_log = 0
-        if (!inserted) {
-          emit_section()
-        }
-      }
-      !inserted && is_table($0, images) {
-        emit_section()
-      }
-      { print }
-      END {
-        if (!inserted) {
-          emit_section()
-        }
-      }
-    ' "${config_path}" > "${tmp}"
-  fi
-  header_count="$(count_live_cubelet_s3_headers "${tmp}")"
-  if [[ "${header_count}" -ne 1 ]]; then
-    rm -f "${tmp}"
-    die "expected exactly one live ${header} (got ${header_count})"
-  fi
-  enable_in_section="$(awk -v header="${header}" -v enable_toml="${enable_toml}" '
-    function is_table(line, name,    t) {
-      t = line
-      sub(/^[[:space:]]+/, "", t)
-      return index(t, name) == 1
-    }
-    is_table($0, header) { in_s3 = 1; next }
-    in_s3 && /^[[:space:]]*\[/ { in_s3 = 0 }
-    in_s3 && $0 ~ ("^[[:space:]]*enable[[:space:]]*=[[:space:]]*" enable_toml "[[:space:]]*$") {
-      found = 1
-    }
-    END { print found + 0 }
-  ' "${tmp}")"
-  if [[ "${enable_in_section}" -ne 1 ]]; then
-    rm -f "${tmp}"
-    die "failed to set ${header} enable = ${enable_toml}"
-  fi
-  mv -f "${tmp}" "${config_path}"
-  log "updated cubelet cow.s3 enable=${enable_toml}"
-}
-
 # write_cubelet_jfs_config CONFIG_PATH MOUNT_PATH ROOT CACHE_DIR [0|1]
 # Enable the shared JuiceFS backend and keep its paths aligned with the mount
 # service. The section is part of current Cubelet configs; refusing a missing
@@ -241,7 +104,7 @@ write_cubelet_jfs_config() {
   log "updated Cubelet cow.jfs enable=${enable_toml} at ${mount_path}"
 }
 
-# write_cubelet_cubestor_config CONFIG_PATH LOCAL_DIR SHARED_DIR CLI_PATH SOCKET_PATH [0|1] [CONFIG_FILE] [COMMAND_TIMEOUT_MS] [SYNC_TIMEOUT_MS] [VERIFY_CRC]
+# write_cubelet_cubestor_config CONFIG_PATH LOCAL_DIR SHARED_DIR CLI_PATH SOCKET_PATH [0|1] [CONFIG_FILE] [COMMAND_TIMEOUT_MS] [SYNC_TIMEOUT_MS] [VERIFY_CRC] [MEMORY_DEVICE_IDLE_TTL]
 # Keep [cow.cubestor] aligned with the installed layout and the one-click switch.
 # scripts/systemd/cubestor-mount.sh configures cubestor too, but a package upgrade replaces
 # config.toml wholesale, so every Cubelet start must re-apply the desired state
@@ -249,9 +112,9 @@ write_cubelet_jfs_config() {
 # empty on purpose: Cubelet then resolves <data_path>/cubestor/share itself.
 # CONFIG_FILE is the cubestor.conf shared by cubestord and cubestorcli; it is
 # what lets Cubelet's CLI calls omit --unix/--local-dir/--shared-dir.
-# An empty COMMAND_TIMEOUT_MS / SYNC_TIMEOUT_MS / VERIFY_CRC leaves the existing
-# keys alone, so Cubelet keeps its own defaults instead of being pinned to an
-# empty value.
+# An empty COMMAND_TIMEOUT_MS / SYNC_TIMEOUT_MS / VERIFY_CRC /
+# MEMORY_DEVICE_IDLE_TTL leaves the existing keys alone, so Cubelet keeps its
+# own defaults instead of being pinned to an empty value.
 write_cubelet_cubestor_config() {
   local config_path="${1:-}"
   local local_dir="${2:-}"
@@ -263,7 +126,8 @@ write_cubelet_cubestor_config() {
   local command_timeout_ms="${8:-}"
   local sync_timeout_ms="${9:-}"
   local verify_crc_raw="${10:-}"
-  local enable_toml verify_crc_toml=""
+  local memory_device_idle_ttl_raw="${11:-}"
+  local enable_toml verify_crc_toml="" memory_device_idle_ttl=""
   local header='[plugins."io.cubelet.internal.v1.storage".cow.cubestor]'
   local tmp
   [[ -f "${config_path}" ]] || die "required file not found: ${config_path}"
@@ -280,6 +144,15 @@ write_cubelet_cubestor_config() {
     false|FALSE|0|no|NO|off|OFF) verify_crc_toml=false ;;
     *) die "write_cubelet_cubestor_config verify_crc must be true/false/1/0 (got: '${verify_crc_raw}')" ;;
   esac
+  if [[ -n "${memory_device_idle_ttl_raw}" ]]; then
+    [[ "${memory_device_idle_ttl_raw}" =~ ^[0-9]+$ ]] \
+      || die "write_cubelet_cubestor_config memory_device_idle_ttl must be a non-negative integer (got: '${memory_device_idle_ttl_raw}')"
+    memory_device_idle_ttl="${memory_device_idle_ttl_raw#"${memory_device_idle_ttl_raw%%[!0]*}"}"
+    memory_device_idle_ttl="${memory_device_idle_ttl:-0}"
+    if (( ${#memory_device_idle_ttl} > 10 || 10#${memory_device_idle_ttl} > 4294967295 )); then
+      die "write_cubelet_cubestor_config memory_device_idle_ttl must be <= 4294967295 (got: '${memory_device_idle_ttl_raw}')"
+    fi
+  fi
   for value in "${local_dir}" "${shared_dir}" "${cli_path}" "${socket_path}" "${cubestor_conf}"; do
     [[ "${value}" != *$'\n'* && "${value}" != *'"'* ]] \
       || die "invalid newline or quote in Cubestor path"
@@ -293,7 +166,8 @@ write_cubelet_cubestor_config() {
     -v cubestor_conf="${cubestor_conf}" \
     -v command_timeout_ms="${command_timeout_ms}" \
     -v sync_timeout_ms="${sync_timeout_ms}" \
-    -v verify_crc_toml="${verify_crc_toml}" '
+    -v verify_crc_toml="${verify_crc_toml}" \
+    -v memory_device_idle_ttl="${memory_device_idle_ttl}" '
   function is_table(line, name, t) {
     t = line
     sub(/^[[:space:]]+/, "", t)
@@ -315,6 +189,7 @@ write_cubelet_cubestor_config() {
       if (!seen_cmd_timeout && command_timeout_ms != "") print "    command_timeout_ms = " command_timeout_ms
       if (!seen_sync_timeout && sync_timeout_ms != "") print "    sync_timeout_ms = " sync_timeout_ms
       if (!seen_verify_crc && verify_crc_toml != "") print "    verify_crc = " verify_crc_toml
+      if (!seen_mem_idle_ttl && memory_device_idle_ttl != "") print "    memory_device_idle_ttl = " memory_device_idle_ttl
       in_cubestor = 0
     }
   }
@@ -358,9 +233,14 @@ write_cubelet_cubestor_config() {
     else print
     seen_verify_crc = 1; next
   }
+  in_cubestor && /^[[:space:]]*memory_device_idle_ttl[[:space:]]*=/ {
+    if (memory_device_idle_ttl != "") print "    memory_device_idle_ttl = " memory_device_idle_ttl
+    else print
+    seen_mem_idle_ttl = 1; next
+  }
   { print }
   END { flush_block() }
   ' "${config_path}" > "${tmp}"
   mv -f "${tmp}" "${config_path}"
-  log "updated Cubelet cow.cubestor enable=${enable_toml} local=${local_dir} verify_crc=${verify_crc_toml:-unchanged}"
+  log "updated Cubelet cow.cubestor enable=${enable_toml} local=${local_dir} verify_crc=${verify_crc_toml:-unchanged} memory_device_idle_ttl=${memory_device_idle_ttl:-unchanged}"
 }

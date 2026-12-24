@@ -18,16 +18,17 @@ split("\n")[:-1]
       elif . == "blobstore" then "Blobstore"
       elif . == "redisx" then "Redis Cluster"
       elif . == "kernelcmdline" then "Kernel Cmdline"
-      elif . == "cube-lifecycle-manager" then "Cube Lifecycle Manager"
       elif . == "cubelet" then "Cubelet"
       elif . == "cubevs" then "CubeVS"
       elif . == "sandboxrestart" then "Sandbox Restart"
       elif . == "snapshotmode" then "Snapshot Mode"
+      elif . == "telemetry" then "Telemetry"
       elif . == "agent" then "Agent"
       elif . == "hypervisor" then "Hypervisor"
       elif . == "volume-s3" then "S3 Volume Plugin"
       elif . == "volume-nfs" then "NFS Volume Plugin"
       elif . == "volume-cos-rpc" then "COS RPC Volume Plugin"
+      elif . == "volume-juicefs" then "JuiceFS Volume Controller"
       elif . == "proto" then "Proto"
       elif . == "cubebench" then "CubeBench"
       elif . == "cubeegress" then "CubeEgress"
@@ -48,23 +49,24 @@ split("\n")[:-1]
       elif . == "blobstore" then "blobstore-test"
       elif . == "redisx" then "redisx-test"
       elif . == "kernelcmdline" then "kernelcmdline-test"
-      elif . == "cube-lifecycle-manager" then "cube-lifecycle-manager-test"
       elif . == "cubelet" then "cubelet-test"
       elif . == "cubevs" then "cubevs-test"
       elif . == "sandboxrestart" then "sandboxrestart-test"
       elif . == "snapshotmode" then "snapshotmode-test"
+      elif . == "telemetry" then "telemetry-test"
       elif . == "agent" then "agent-test"
       elif . == "hypervisor" then "hypervisor-test"
       elif . == "volume-s3" then "cube-volume-s3-test"
       elif . == "volume-nfs" then "cube-volume-nfs-test"
       elif . == "volume-cos-rpc" then "cube-volume-cos-rpc-test"
+      elif . == "volume-juicefs" then "cube-volume-juicefs-controller-test"
       elif . == "proto" then "proto-test"
       elif . == "cubebench" then "cubebench-test"
       elif . == "cubeegress" then "cubeegress-test"
       else error("unsupported component: " + .)
       end
     ),
-    requires_builder: (. != "CubeProxy" and . != "cubelog" and . != "cubedb" and . != "blobstore" and . != "redisx" and . != "kernelcmdline" and . != "proto" and . != "cubebench" and . != "cubeegress" and . != "sandboxrestart" and . != "snapshotmode"),
+    requires_builder: (. != "CubeProxy" and . != "cubelog" and . != "cubedb" and . != "blobstore" and . != "redisx" and . != "kernelcmdline" and . != "proto" and . != "cubebench" and . != "cubeegress" and . != "sandboxrestart" and . != "snapshotmode" and . != "telemetry"),
     run_mode: "root_make"
   })
 | [
@@ -87,6 +89,12 @@ split("\n")[:-1]
           ($component + {
             display_name: "CubeTemplateCenter Docker",
             make_target: "test-docker",
+            requires_builder: false,
+            run_mode: "cubetemplatecenter_host"
+          }),
+          ($component + {
+            display_name: "CubeTemplateCenter LayerStream",
+            make_target: "test-layerstream",
             requires_builder: false,
             run_mode: "cubetemplatecenter_host"
           })

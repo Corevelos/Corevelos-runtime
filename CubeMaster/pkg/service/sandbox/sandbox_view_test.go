@@ -67,6 +67,10 @@ func TestDecidePauseViewTable(t *testing.T) {
 		add(pausesnap.StatusDeleteFailed, true, obs, asPaused)
 	}
 
+	for _, obs := range []int32{created, running, paused} {
+		add(pausesnap.StatusResuming, true, obs, pauseView{override: true, status: unknown})
+	}
+	add(pausesnap.StatusResuming, false, 0, pauseView{override: true, status: unknown})
 	add("nope", false, 0, keep)
 	add("nope", true, running, keep)
 	add(" ready ", true, running, stale)
@@ -114,7 +118,7 @@ func specWithIdentity() *types.CreateCubeSandboxReq {
 		},
 		Annotations: map[string]string{
 			AnnotationHostDirMount:                        `[{"hostPath":"/data/shared/a","mountPath":"/mnt"}]`,
-			constants.CubeAnnotationStorageBackend:        "s3",
+			constants.CubeAnnotationStorageBackend:        "jfs",
 			constants.CubeAnnotationAppSnapshotTemplateID: "tpl-from-annotation",
 		},
 		Containers: []*types.Container{

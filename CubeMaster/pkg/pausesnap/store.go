@@ -35,6 +35,9 @@ const (
 	// exists only as this binding plus the node-local package.
 	StatusReady = "READY"
 	statusReady = StatusReady
+	// StatusResuming records a possible Create dispatch. It has no timeout:
+	// an expired operation lock is not evidence that the target did not start.
+	StatusResuming = "RESUMING"
 	// StatusCreating marks a pause in flight: the binding is written before the
 	// node call and completed or failed after it.
 	StatusCreating = "CREATING"
@@ -95,9 +98,35 @@ type Record struct {
 	Backend             string
 	RemoteStatus        string
 	OriginHostFactsJSON string
+	OriginMachineType   string
 	ExportUUIDs         string
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
+}
+
+// DerivedRemoteStatus returns the effective remote replication status to report
+// for a pause binding across both Info and List views.
+//
+// MarkFailed updates status and last_error without touching remote_status, so a
+// failed shared-backend binding still stores "pending" in the database; this
+// helper maps that case to "failed" so callers never observe a permanent
+// "pending" on a failed pause.
+func DerivedRemoteStatus(rec *Record) string {
+	if rec == nil {
+		return ""
+	}
+	remoteStatus := strings.TrimSpace(rec.RemoteStatus)
+	switch strings.ToUpper(strings.TrimSpace(rec.Status)) {
+	case StatusFailed:
+		if remoteStatus != "" {
+			return constants.RemoteStatusFailed
+		}
+		return ""
+	case StatusCreating, StatusReady, StatusDeleteFailed, StatusResuming:
+		return remoteStatus
+	default:
+		return ""
+	}
 }
 
 // ListOptions narrows List. Empty fields match every binding.
@@ -168,6 +197,7 @@ func Begin(ctx context.Context, sandboxID, nodeID, nodeIP, instanceType, backend
 		Backend:             normalized,
 		RemoteStatus:        constants.SnapshotRemoteStatus(normalized),
 		OriginHostFactsJSON: freezeOriginHostFacts(ctx, nodeID),
+		OriginMachineType:   nodemeta.NodeMachineType(nodeID, nodeIP),
 	}
 	if err := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).Create(row).Error; err != nil {
 		return "", err
@@ -175,10 +205,121 @@ func Begin(ctx context.Context, sandboxID, nodeID, nodeIP, instanceType, backend
 	return snapID, nil
 }
 
+// ResumeDispatch records the target node and internal request ID of a
+// dispatched resume so retries or deletes can safely reconcile an interrupted
+// attempt without creating a duplicate VM.
+type ResumeDispatch struct {
+	NodeID    string `json:"resume_node_id"`
+	NodeIP    string `json:"resume_node_ip"`
+	RequestID string `json:"resume_request_id"`
+}
+
+// ParseResumeMarker decodes the dispatch metadata stored in LastError for a
+// RESUMING binding.
+func ParseResumeMarker(raw string) (ResumeDispatch, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return ResumeDispatch{}, false
+	}
+	var d ResumeDispatch
+	if err := json.Unmarshal([]byte(raw), &d); err != nil || d.NodeIP == "" || d.RequestID == "" {
+		return ResumeDispatch{}, false
+	}
+	return d, true
+}
+
+// IsResumingOnLiveTarget reports whether rec is a RESUMING binding dispatched
+// to a node other than the lost one that is not marked down. Unknown targets
+// are treated as live (fail-safe) so an in-flight cross-node resume is kept.
+func IsResumingOnLiveTarget(rec *Record, lostNodeID, lostNodeIP string) bool {
+	if rec == nil || rec.Status != StatusResuming {
+		return false
+	}
+	dispatch, ok := ParseResumeMarker(rec.LastError)
+	if !ok {
+		return false
+	}
+	lostNodeID = strings.TrimSpace(lostNodeID)
+	lostNodeIP = strings.TrimSpace(lostNodeIP)
+	sameLost := (lostNodeID != "" && dispatch.NodeID != "" && dispatch.NodeID == lostNodeID) ||
+		(lostNodeIP != "" && dispatch.NodeIP != "" && dispatch.NodeIP == lostNodeIP)
+	if sameLost {
+		return false
+	}
+	return !localcache.IsNodeMarkedDown(dispatch.NodeID, dispatch.NodeIP)
+}
+
+// BeginResume reserves this READY generation for one specific Create. Preserve
+// the snapshot origin; the pending target and internal RPC ID are recorded
+// separately so operators or retries can reconcile a lost reply without redispatching.
+func BeginResume(ctx context.Context, id, snap, targetNode, targetIP, request string) (string, error) {
+	client := getDB()
+	if client == nil {
+		return "", ErrNotReady
+	}
+	if id == "" || snap == "" || targetNode == "" || targetIP == "" || request == "" {
+		return "", errors.New("missing resume dispatch identity")
+	}
+	marker, err := json.Marshal(ResumeDispatch{NodeID: targetNode, NodeIP: targetIP, RequestID: request})
+	if err != nil || len(marker) > 1024 {
+		return "", errors.New("invalid resume dispatch identity")
+	}
+	res := client.WithContext(ctx).Model(&models.PauseSnapshotRecord{}).
+		Where("sandbox_id = ? AND snapshot_id = ? AND status = ?", id, snap, StatusReady).
+		Updates(map[string]any{"status": StatusResuming, "last_error": string(marker)})
+	if res.Error != nil {
+		return "", res.Error
+	}
+	if res.RowsAffected != 1 {
+		return "", ErrNotFound
+	}
+	return string(marker), nil
+}
+
+// RevertResume restores a RESUMING reservation back to READY when the target
+// Create deterministically failed before starting or was confirmed cleaned up.
+func RevertResume(ctx context.Context, id, snap, marker string) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	if id == "" || snap == "" || marker == "" {
+		return ErrNotFound
+	}
+	res := client.WithContext(ctx).Model(&models.PauseSnapshotRecord{}).
+		Where("sandbox_id = ? AND snapshot_id = ? AND status = ? AND last_error = ?", id, snap, StatusResuming, marker).
+		Updates(map[string]any{"status": StatusReady, "last_error": ""})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// FinishResume consumes only the attempt whose new route was published.
+func FinishResume(ctx context.Context, id, snap, marker string) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	if marker == "" {
+		return ErrNotFound
+	}
+	res := client.WithContext(ctx).Where("sandbox_id = ? AND snapshot_id = ? AND status = ? AND last_error = ?", id, snap, StatusResuming, marker).Delete(&models.PauseSnapshotRecord{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // Complete marks the pause snapshot READY and records the node + plugin volumes.
-// S3 requires export_uuids; JFS tracks writeback readiness without UUIDs
-// because its namespace is shared. CubeMaster does not query Cubelet here.
-func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instanceType string, pluginVolumeIDs []string, exportUUIDs string) error {
+// JFS and cubestor track writeback readiness without UUIDs because their
+// namespace is shared. CubeMaster does not query Cubelet here.
+func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instanceType string, pluginVolumeIDs []string) error {
 	client := getDB()
 	if client == nil {
 		return ErrNotReady
@@ -208,19 +349,10 @@ func Complete(ctx context.Context, sandboxID, snapshotID, nodeID, nodeIP, instan
 		return err
 	}
 	if constants.IsRemoteTrackedBackend(existing.Backend) {
-		if constants.IsJFSBackend(existing.Backend) || constants.IsCubestorBackend(existing.Backend) {
-			updates["export_uuids"] = ""
-			updates["remote_status"] = constants.RemoteStatusInProgress
-		} else if raw := strings.TrimSpace(exportUUIDs); raw != "" {
-			updates["export_uuids"] = raw
-			updates["remote_status"] = constants.RemoteStatusInProgress
-		} else {
-			updates["export_uuids"] = ""
-			updates["remote_status"] = constants.RemoteStatusFailed
-		}
+		updates["remote_status"] = constants.RemoteStatusInProgress
 	}
 	res := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
-		Where("snapshot_id = ? AND sandbox_id = ?", snapshotID, sandboxID).
+		Where("snapshot_id = ? AND sandbox_id = ? AND status IN ?", snapshotID, sandboxID, []string{statusCreating, statusFailed, statusReady}).
 		Updates(updates)
 	if res.Error != nil {
 		return res.Error
@@ -300,7 +432,8 @@ func MarkDeleteFailed(ctx context.Context, sandboxID, snapshotID, errMsg string)
 		errMsg = errMsg[:1024]
 	}
 	res := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
-		Where("snapshot_id = ? AND sandbox_id = ?", snapshotID, sandboxID).
+		Where("snapshot_id = ? AND sandbox_id = ? AND status IN ?", snapshotID, sandboxID,
+			[]string{statusReady, statusFailed, statusCreating, statusDeleteFailed}).
 		Updates(map[string]any{
 			"status":     statusDeleteFailed,
 			"last_error": errMsg,
@@ -424,6 +557,7 @@ func recordFromModel(row *models.PauseSnapshotRecord) *Record {
 		Backend:             row.Backend,
 		RemoteStatus:        row.RemoteStatus,
 		OriginHostFactsJSON: row.OriginHostFactsJSON,
+		OriginMachineType:   row.OriginMachineType,
 		ExportUUIDs:         row.ExportUUIDs,
 		CreatedAt:           row.CreatedAt,
 		UpdatedAt:           row.UpdatedAt,
@@ -500,6 +634,34 @@ func uniqueNonEmpty(ids []string) []string {
 
 // Delete removes the pause-snapshot binding (best-effort GC after Resume).
 func Delete(ctx context.Context, snapshotID string) error {
+	client := getDB()
+	if client == nil {
+		return ErrNotReady
+	}
+	snapshotID = strings.TrimSpace(snapshotID)
+	if snapshotID == "" {
+		return errors.New("snapshotID is required")
+	}
+	res := client.WithContext(ctx).Table(constants.PauseSnapshotTableName).
+		Where("snapshot_id = ? AND status <> ?", snapshotID, StatusResuming).
+		Delete(&models.PauseSnapshotRecord{})
+	if res.Error != nil || res.RowsAffected != 0 {
+		return res.Error
+	}
+	var reserved int64
+	if err := client.WithContext(ctx).Model(&models.PauseSnapshotRecord{}).
+		Where("snapshot_id = ? AND status = ?", snapshotID, StatusResuming).Count(&reserved).Error; err != nil {
+		return err
+	}
+	if reserved != 0 {
+		return errors.New("resume dispatch pending reconciliation")
+	}
+	return nil
+}
+
+// DeleteForLostNode removes any pause binding, including an interrupted RESUMING row,
+// when the node owning the sandbox is confirmed lost.
+func DeleteForLostNode(ctx context.Context, snapshotID string) error {
 	client := getDB()
 	if client == nil {
 		return ErrNotReady

@@ -37,7 +37,6 @@ add_all_components() {
 	add_component "blobstore"
 	add_component "redisx"
 	add_component "kernelcmdline"
-	add_component "cube-lifecycle-manager"
 	add_component "cubelet"
 	add_component "cubevs"
 	add_component "agent"
@@ -45,11 +44,13 @@ add_all_components() {
 	add_component "volume-s3"
 	add_component "volume-nfs"
 	add_component "volume-cos-rpc"
+	add_component "volume-juicefs"
 	add_component "proto"
 	add_component "cubebench"
 	add_component "cubeegress"
 	add_component "sandboxrestart"
 	add_component "snapshotmode"
+	add_component "telemetry"
 }
 
 add_shared_module_consumers() {
@@ -62,7 +63,7 @@ add_shared_module_consumers() {
 # Mirrors requires_builder in tests/unittest/unit-test-matrix.jq.
 component_needs_builder() {
 	case "$1" in
-	CubeProxy | cubelog | cubedb | blobstore | redisx | kernelcmdline | proto | cubebench | cubeegress | sandboxrestart | snapshotmode)
+	CubeProxy | cubelog | cubedb | blobstore | redisx | kernelcmdline | proto | cubebench | cubeegress | sandboxrestart | snapshotmode | telemetry)
 		return 1
 		;;
 	*)
@@ -183,6 +184,7 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		add_component "CubeTemplateCenter"
 		add_component "cubelet"
 		add_component "volume-cos-rpc"
+		add_component "volume-juicefs"
 		;;
 	pkgs/sandboxrestart/*)
 		add_component "sandboxrestart"
@@ -192,6 +194,10 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		add_component "snapshotmode"
 		add_shared_module_consumers
 		;;
+	pkgs/telemetry/*)
+		add_component "telemetry"
+		add_shared_module_consumers
+		;;
 	pkgs/kernelcmdline/*)
 		# Run the shared policy's own tests plus the consumers that compile it.
 		# Importer go test never runs a dependency's _test.go files.
@@ -199,9 +205,6 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		add_component "CubeMaster"
 		add_component "CubeTemplateCenter"
 		add_component "cubelet"
-		;;
-	cube-lifecycle-manager/*)
-		add_component "cube-lifecycle-manager"
 		;;
 	cubecow/*)
 		add_component "cubecow"
@@ -228,6 +231,9 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		;;
 	examples/volume/cos/rpc/*)
 		add_component "volume-cos-rpc"
+		;;
+	examples/volume/juicefs/controller/*)
+		add_component "volume-juicefs"
 		;;
 	CubeEgress/*)
 		add_component "cubeegress"

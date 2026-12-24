@@ -77,6 +77,7 @@ fn build_router_with_timeouts(state: AppState, standard: Duration, lifecycle: Du
         .merge(snapshot_long_router)
         .merge(fork_router)
         .with_state(state)
+        .layer(middleware::from_fn(crate::metrics::http_metrics_layer))
         .layer(middleware::from_fn(crate::telemetry::layer))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
 }
@@ -330,6 +331,7 @@ mod tests {
                     130589,
                     "failed to resume paused sandbox before delete: shim timeout; retry DELETE after 5 seconds",
                 ),
+                "sb-rollback" => (130600, "previous resume rollback is in progress"),
                 "sb-capacity" => (
                     130409,
                     "resume rejected by paused_resource_release_ratio policy: node is full",
@@ -373,6 +375,11 @@ mod tests {
                 "5",
                 "failed to resume paused sandbox before delete: shim timeout; retry DELETE after 5 seconds",
             ),
+            (
+                "sb-rollback",
+                "2",
+                "previous resume rollback is in progress",
+            ),
         ] {
             let response = server.delete(&format!("/sandboxes/{sandbox_id}")).await;
 
@@ -409,6 +416,7 @@ mod tests {
     ) -> (TestServer, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use axum::{
             extract::{Path, State},
+            response::IntoResponse,
             routing::get,
         };
 
@@ -447,18 +455,40 @@ mod tests {
             }
         }
 
-        async fn delete_snapshot(State(m): Mock, Path(id): Path<String>) -> Json<Value> {
+        async fn delete_snapshot(State(m): Mock, Path(id): Path<String>) -> impl IntoResponse {
             m.calls
                 .lock()
                 .unwrap()
                 .push(format!("delete_snapshot:{id}"));
-            Json(serde_json::json!({
-                "RequestID": "req-1",
-                "ret": { "ret_code": 0, "ret_msg": "success" },
-                "snapshot_id": id,
-                "operation_id": "op-1",
-                "status": "READY"
-            }))
+            // CubeMaster sends business errors in an HTTP 200 envelope without an operation.
+            let rejection = |code, message: &str| {
+                Json(serde_json::json!({
+                    "RequestID": "req-1",
+                    "ret": { "ret_code": code, "ret_msg": message }
+                }))
+                .into_response()
+            };
+            match id.as_str() {
+                "snap-busy" => rejection(130409, "snapshot snap-busy is already deleting"),
+                "snap-unavailable" => rejection(130503, "snapshot store unavailable"),
+                "snap-missing" => rejection(130404, "snapshot not found"),
+                "snap-failed" => rejection(130593, "context deadline exceeded"),
+                "snap-http-error" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                "snap-ready" => Json(serde_json::json!({
+                    "RequestID": "req-1",
+                    "ret": { "ret_code": 200, "ret_msg": "success" },
+                    "operation": { "snapshot_id": id, "operation_id": "op-ready", "status": "READY" }
+                }))
+                .into_response(),
+                _ => Json(serde_json::json!({
+                    "RequestID": "req-1",
+                    "ret": { "ret_code": 0, "ret_msg": "success" },
+                    "snapshot_id": id,
+                    "operation_id": "op-1",
+                    "status": "READY"
+                }))
+                .into_response(),
+            }
         }
 
         async fn delete_template(State(m): Mock, Json(body): Json<Value>) -> Json<Value> {
@@ -589,6 +619,79 @@ mod tests {
         assert_eq!(resp.status_code(), StatusCode::NO_CONTENT);
         assert_eq!(resp.header("x-operation-id"), "op-1");
         assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-abc"]);
+    }
+
+    #[tokio::test]
+    async fn delete_by_snap_id_preserves_conflict_with_or_without_snapshot_only() {
+        for snapshot_only in [false, true] {
+            let (server, calls) = delete_routing_server(vec![], false).await;
+            let mut request = server.delete("/templates/snap-busy");
+            if snapshot_only {
+                request = request.add_query_param("snapshot_only", "true");
+            }
+            let resp = request.await;
+
+            assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-busy"]);
+            assert_eq!(resp.status_code(), StatusCode::CONFLICT, "{}", resp.text());
+            let error: crate::models::ApiError = resp.json();
+            assert_eq!(error.code, 409);
+            assert_eq!(error.message, "snapshot snap-busy is already deleting");
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_maps_master_unavailable_to_retryable_503() {
+        let (server, calls) = delete_routing_server(vec![], false).await;
+        let resp = server
+            .delete("/templates/snap-unavailable")
+            .add_query_param("snapshot_only", "true")
+            .await;
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["delete_snapshot:snap-unavailable"]
+        );
+        assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.header(RETRY_AFTER), "1");
+        let error: crate::models::ApiError = resp.json();
+        assert_eq!(error.code, 503);
+        assert_eq!(error.message, "snapshot store unavailable");
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_preserves_not_found_and_server_errors() {
+        for (id, status) in [
+            ("snap-missing", StatusCode::NOT_FOUND),
+            ("snap-failed", StatusCode::INTERNAL_SERVER_ERROR),
+            ("snap-http-error", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let (server, calls) = delete_routing_server(vec![], false).await;
+            let resp = server
+                .delete(&format!("/templates/{id}"))
+                .add_query_param("snapshot_only", "true")
+                .await;
+            assert_eq!(resp.status_code(), status, "{id}: {}", resp.text());
+            let error: crate::models::ApiError = resp.json();
+            assert_eq!(error.code, i32::from(status.as_u16()));
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![format!("delete_snapshot:{id}")]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_returns_operation_id_on_success() {
+        let (server, calls) = delete_routing_server(vec![], false).await;
+        let resp = server
+            .delete("/templates/snap-ready")
+            .add_query_param("snapshot_only", "true")
+            .await;
+
+        assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-ready"]);
+        assert_eq!(resp.status_code(), StatusCode::NO_CONTENT);
+        assert_eq!(resp.header("x-operation-id"), "op-ready");
+        assert!(resp.text().is_empty());
     }
 
     #[tokio::test]
@@ -1537,6 +1640,241 @@ mod tests {
         assert_eq!(states, ["pausing"]);
     }
 
+    /// E2B Python SDK >= 2.67.0 unconditionally reads `pausedRetentionSeconds`
+    /// and `expiresAt` from both `ListedSandbox` and `SandboxDetail`, raising
+    /// `KeyError` when either key is omitted. Both keys must stay present as
+    /// explicit JSON `null` on all list and detail routes when no paused
+    /// retention policy is configured.
+    #[tokio::test]
+    async fn sandbox_list_and_detail_routes_include_nullable_paused_retention_fields() {
+        async fn list_handler(Json(_request): Json<Value>) -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-list",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "size": 1,
+                "data": [{
+                    "sandbox_id": "sb-e2b",
+                    "host_id": "h1",
+                    "status": 1,
+                    "template_id": "tpl-1"
+                }]
+            }))
+        }
+
+        async fn info_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-info",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "data": [{
+                    "sandbox_id": "sb-e2b",
+                    "host_id": "h1",
+                    "status": 1,
+                    "template_id": "tpl-1",
+                    "cpu_count": 2,
+                    "memory_mb": 1024,
+                    "disk_size_mb": 2048
+                }]
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let address = listener.local_addr().expect("mock CubeMaster address");
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/cube/sandbox/list", post(list_handler))
+                    .route("/cube/sandbox/info", axum::routing::get(info_handler)),
+            )
+            .await
+            .expect("mock CubeMaster server should run");
+        });
+
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let response = server.get(path).await;
+            assert_eq!(response.status_code(), StatusCode::OK, "{path}");
+            let body: Vec<Value> = response.json();
+            assert_eq!(body.len(), 1, "{path}");
+            let obj = body[0].as_object().expect("list item should be object");
+            assert_eq!(
+                obj.get("pausedRetentionSeconds"),
+                Some(&Value::Null),
+                "{path} must serialize explicit null pausedRetentionSeconds"
+            );
+            assert_eq!(
+                obj.get("expiresAt"),
+                Some(&Value::Null),
+                "{path} must serialize explicit null expiresAt"
+            );
+        }
+
+        let detail_resp = server.get("/sandboxes/sb-e2b").await;
+        assert_eq!(detail_resp.status_code(), StatusCode::OK);
+        let detail_body: Value = detail_resp.json();
+        let detail_obj = detail_body
+            .as_object()
+            .expect("detail response should be object");
+        assert_eq!(
+            detail_obj.get("pausedRetentionSeconds"),
+            Some(&Value::Null),
+            "GET /sandboxes/{{id}} must serialize explicit null pausedRetentionSeconds"
+        );
+        assert_eq!(
+            detail_obj.get("expiresAt"),
+            Some(&Value::Null),
+            "GET /sandboxes/{{id}} must serialize explicit null expiresAt"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_routes_accept_e2b_cpu_count_and_memory_mb_and_reject_conflicts() {
+        use axum::{extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture {
+            bodies: Arc<Mutex<Vec<Value>>>,
+        }
+
+        async fn create_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            capture.bodies.lock().unwrap().push(body);
+            Json(serde_json::json!({
+                "requestID": "req-create",
+                "sandbox_id": "sb-e2b-size",
+                "ret": { "ret_code": 0, "ret_msg": "ok" }
+            }))
+        }
+
+        let captured = Capture::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let address = listener.local_addr().expect("mock CubeMaster address");
+        let server_capture = captured.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/cube/sandbox", post(create_handler))
+                    .with_state(server_capture),
+            )
+            .await
+            .expect("mock CubeMaster server should run");
+        });
+
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let resp = server
+                .post(path)
+                .json(&serde_json::json!({
+                    "templateID": "tpl-1",
+                    "cpuCount": 4,
+                    "memoryMB": 4096
+                }))
+                .await;
+            assert_eq!(
+                resp.status_code(),
+                StatusCode::CREATED,
+                "{path}: {}",
+                resp.text()
+            );
+        }
+
+        let matching = server
+            .post("/v2/sandboxes")
+            .json(&serde_json::json!({
+                "templateID": "tpl-1",
+                "cpu": 4000,
+                "cpuCount": 4,
+                "memory": 2048,
+                "memoryMB": 2048
+            }))
+            .await;
+        assert_eq!(
+            matching.status_code(),
+            StatusCode::CREATED,
+            "{}",
+            matching.text()
+        );
+
+        for (path, payload, expected_msg) in [
+            (
+                "/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "cpu": 4000, "cpuCount": 2}),
+                "conflicting cpu",
+            ),
+            (
+                "/v2/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "memory": 2048, "memoryMB": 4096}),
+                "conflicting memory",
+            ),
+            (
+                "/v2/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "cpuCount": 0}),
+                "cpuCount must be a positive integer",
+            ),
+            (
+                "/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "memoryMB": 0}),
+                "memoryMB must be a positive integer",
+            ),
+            (
+                "/v2/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "cpuCount": u32::MAX}),
+                "overflows millicores",
+            ),
+        ] {
+            let resp = server.post(path).json(&payload).await;
+            assert_eq!(
+                resp.status_code(),
+                StatusCode::BAD_REQUEST,
+                "{path}: {}",
+                resp.text()
+            );
+            let err: crate::models::ApiError = resp.json();
+            assert_eq!(err.code, 400);
+            assert!(
+                err.message.contains(expected_msg),
+                "{path} expected '{expected_msg}' in '{}'",
+                err.message
+            );
+        }
+
+        let bodies = captured.bodies.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "only the 3 valid create requests should reach CubeMaster"
+        );
+        for (idx, expected_mem) in [(0, "4096Mi"), (1, "4096Mi"), (2, "2048Mi")] {
+            assert_eq!(bodies[idx]["resources"]["cpu"], serde_json::json!("4000m"));
+            assert_eq!(
+                bodies[idx]["resources"]["mem"],
+                serde_json::json!(expected_mem)
+            );
+            assert!(bodies[idx].get("cpuCount").is_none());
+            assert!(bodies[idx].get("memoryMB").is_none());
+        }
+    }
+
     async fn sandbox_list_server<F, Fut>(list_handler: F) -> TestServer
     where
         F: Fn(Json<Value>) -> Fut + Clone + Send + 'static,
@@ -1561,181 +1899,6 @@ mod tests {
         };
         let state = AppState::new(config, arc(NoopLogger)).await;
         TestServer::new(build_router(state)).expect("router should build")
-    }
-
-    #[tokio::test]
-    async fn s3_backend_requests_emit_deprecation_headers_without_blocking() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("mock CubeMaster listener should bind");
-        let address = listener.local_addr().expect("mock CubeMaster address");
-        tokio::spawn(async move {
-            let router = Router::new()
-                .route(
-                    "/cube/template/from-image",
-                    post(|| async {
-                        Json(serde_json::json!({
-                            "RequestID": "req-tpl",
-                            "ret": { "ret_code": 0, "ret_msg": "ok" },
-                            "job": {
-                                "job_id": "job-1",
-                                "template_id": "tpl-1",
-                                "status": "PENDING"
-                            }
-                        }))
-                    }),
-                )
-                .route(
-                    "/cube/sandbox",
-                    post(|| async {
-                        Json(serde_json::json!({
-                            "RequestID": "req-sb",
-                            "ret": { "ret_code": 0, "ret_msg": "ok" },
-                            "sandbox_id": "sb-1",
-                            "template_id": "tpl-1",
-                            "host_id": "h-1",
-                            "status": 1
-                        }))
-                    }),
-                )
-                .route(
-                    "/cube/snapshot",
-                    post(|| async {
-                        Json(serde_json::json!({
-                            "RequestID": "req-snap",
-                            "ret": { "ret_code": 0, "ret_msg": "ok" },
-                            "snapshot": {
-                                "snapshot_id": "snap-1",
-                                "status": "READY",
-                                "mode": "full"
-                            }
-                        }))
-                    })
-                    .get(|| async {
-                        Json(serde_json::json!({
-                            "RequestID": "req-snap-list",
-                            "ret": { "ret_code": 0, "ret_msg": "ok" },
-                            "data": [],
-                            "next_token": ""
-                        }))
-                    }),
-                )
-                .route(
-                    "/cube/sandbox/sb-1/rollback",
-                    post(|| async {
-                        Json(serde_json::json!({
-                            "RequestID": "req-rb",
-                            "ret": { "ret_code": 0, "ret_msg": "ok" },
-                            "sandbox_id": "sb-1",
-                            "snapshot_id": "snap-1",
-                            "operation_id": "op-1",
-                            "status": "READY"
-                        }))
-                    }),
-                );
-            axum::serve(listener, router)
-                .await
-                .expect("mock CubeMaster server should run");
-        });
-
-        let config = ServerConfig {
-            cubemaster_url: format!("http://{address}"),
-            ..Default::default()
-        };
-        let state = AppState::new(config, arc(NoopLogger)).await;
-        let server = TestServer::new(build_router(state)).expect("router should build");
-
-        let assert_deprecation = |resp: &axum_test::TestResponse, expect_deprecated: bool| {
-            if expect_deprecated {
-                assert_eq!(
-                    resp.headers()
-                        .get("deprecation")
-                        .and_then(|v| v.to_str().ok()),
-                    Some("true")
-                );
-                let warn = resp
-                    .headers()
-                    .get("warning")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default();
-                assert!(
-                    warn.contains("backend=s3")
-                        && warn.contains("v1.0.0")
-                        && warn.contains("migrate to jfs"),
-                    "unexpected warning header: {warn:?}"
-                );
-            } else {
-                assert!(resp.headers().get("deprecation").is_none());
-                assert!(resp.headers().get("warning").is_none());
-            }
-        };
-
-        for (backend, expect_deprecated) in [("s3", true), (" S3 ", true), ("jfs", false)] {
-            let tpl_resp = server
-                .post("/templates")
-                .json(&serde_json::json!({
-                    "image": "ubuntu:22.04",
-                    "backend": backend,
-                }))
-                .await;
-            assert_eq!(tpl_resp.status_code(), StatusCode::ACCEPTED);
-            assert_deprecation(&tpl_resp, expect_deprecated);
-
-            let sb_resp = server
-                .post("/sandboxes")
-                .json(&serde_json::json!({
-                    "templateID": "tpl-1",
-                    "backend": backend,
-                }))
-                .await;
-            assert_eq!(sb_resp.status_code(), StatusCode::CREATED);
-            assert_deprecation(&sb_resp, expect_deprecated);
-
-            let sb_v2_resp = server
-                .post("/v2/sandboxes")
-                .json(&serde_json::json!({
-                    "templateID": "tpl-1",
-                    "backend": backend,
-                }))
-                .await;
-            assert_eq!(sb_v2_resp.status_code(), StatusCode::CREATED);
-            assert_deprecation(&sb_v2_resp, expect_deprecated);
-
-            let snap_resp = server
-                .post("/sandboxes/sb-1/snapshots")
-                .json(&serde_json::json!({
-                    "backend": backend,
-                }))
-                .await;
-            assert_eq!(snap_resp.status_code(), StatusCode::CREATED);
-            assert_deprecation(&snap_resp, expect_deprecated);
-
-            let rb_resp = server
-                .post("/sandboxes/sb-1/rollback")
-                .json(&serde_json::json!({
-                    "snapshotID": "snap-1",
-                    "backend": backend,
-                }))
-                .await;
-            assert_eq!(rb_resp.status_code(), StatusCode::OK);
-            assert_deprecation(&rb_resp, expect_deprecated);
-
-            let list_resp = server
-                .get("/snapshots")
-                .add_query_param("backend", backend)
-                .await;
-            assert_eq!(list_resp.status_code(), StatusCode::OK);
-            assert_deprecation(&list_resp, expect_deprecated);
-        }
-
-        let omitted_resp = server
-            .post("/templates")
-            .json(&serde_json::json!({
-                "image": "ubuntu:22.04",
-            }))
-            .await;
-        assert_eq!(omitted_resp.status_code(), StatusCode::ACCEPTED);
-        assert_deprecation(&omitted_resp, false);
     }
 
     #[tokio::test]

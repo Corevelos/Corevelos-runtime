@@ -123,8 +123,8 @@ func launchAncestorFromRequest(cb *cubeboxstore.CubeBox) string {
 // first Pause after Create-from-template.
 //
 // After Resume the restore-base is the pause package. Resume keeps that
-// catalog so the next Pause can clone it (S3 also has a live memory
-// volume). Cloning the template and asking for incremental would drop
+// catalog so the next Pause can clone it. Cloning the template and asking for
+// incremental would drop
 // every page that landed in the pause image and stayed clean. The next
 // restore then comes up holey: agent health can still answer, then
 // set_guest_date_time/reseed hang on ttrpc.
@@ -176,6 +176,11 @@ func resolveMemoryObjectFromSnapshotID(ctx context.Context, backend, snapshotID 
 	memoryKind := strings.TrimSpace(entry.MemoryKind)
 	if memoryKind == "" {
 		memoryKind = storage.CowKindVolume
+	}
+	// Cubestor clones by name under the source lifecycle lock. Resolving a
+	// transient device here would create an attachment with no VM owner.
+	if storage.IsCubestorBackend(backend) {
+		return &storage.CowSnapshotObject{Name: memoryVol, Kind: memoryKind}, nil
 	}
 	devPath, err := storage.ResolveObjectPathFor(ctx, backend, memoryVol, memoryKind)
 	if err != nil {
@@ -231,8 +236,8 @@ func tryClonePauseCatalogBase(
 	}
 	memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, base, templateID, memorySizeBytes)
 	if cloneErr != nil {
-		if errors.Is(cloneErr, storage.ErrMemorySnapshotTooSmall) {
-			stepLog.Warnf("pause memory artifact: %s %s too small (%v); falling back to sparse-full snapshot", label, snapshotID, cloneErr)
+		if snapshotBaseFallbackError(cloneErr) {
+			stepLog.Warnf("pause memory artifact: %s %s unusable (%v); falling back to sparse-full snapshot", label, snapshotID, cloneErr)
 			return nil, nil
 		}
 		return nil, cloneErr
@@ -245,9 +250,9 @@ func tryClonePauseCatalogBase(
 // preparePauseMemoryArtifact builds the dest the VMM writes an incremental
 // overlay into.
 //
-//  1. Own memory volume (S3 same-node resume clone or cross-node import).
-//     Resume keeps the pause catalog; this volume is the live clone of
-//     that image (or the cross-node import when no local catalog exists).
+//  1. Own memory volume recorded by an older release. Resume keeps the pause
+//     catalog; this volume is the live clone of that image when no local
+//     catalog exists.
 //  2. Launch ancestor, but only when that image is the VM's last restore
 //     (first Pause after Create-from-template). See
 //     [launchAncestorIsLastRestore].
@@ -255,7 +260,7 @@ func tryClonePauseCatalogBase(
 //     can incremental-overlay onto that image; Cubelet GCs the old
 //     package after this Pause succeeds (or on Destroy).
 //  4. Sparse-full dump into an empty volume when no catalog/volume base is
-//     left (template gone, cold boot, restart, memory resize, or an S3
+//     left (template gone, cold boot, restart, memory resize, or an
 //     own-volume clone that failed).
 func preparePauseMemoryArtifact(
 	ctx context.Context,
@@ -265,6 +270,7 @@ func preparePauseMemoryArtifact(
 	memorySizeBytes uint64,
 	backend string,
 ) (*storage.CowSnapshotObject, string, error) {
+	ctx = storage.WithCubestorVolumeType(ctx, storage.CubestorVolumeTypeCheckpoint)
 	stampLaunchMemoryAncestorOnce(cb, resolveLaunchAncestorSnapshotID(cb))
 	sandboxID := ""
 	if cb != nil {
@@ -334,6 +340,16 @@ func preparePauseMemoryArtifact(
 	return memoryObject, snapshotTypeSparseFull, nil
 }
 
+// commitCubestorVolumeType maps a CommitSandbox target ID to its Cubestor
+// volume type. Control-plane template commits use a "tpl-" ID prefix,
+// whereas user snapshots use "snap-".
+func commitCubestorVolumeType(templateID string) string {
+	if strings.HasPrefix(strings.TrimSpace(templateID), "tpl-") {
+		return storage.CubestorVolumeTypeTemplate
+	}
+	return storage.CubestorVolumeTypeSnapshot
+}
+
 // prepareCommitMemoryArtifact returns the cubecow memory object that
 // cube-runtime (CommitSandbox) will write its memory snapshot into, plus
 // the snapshot type flag for this capture.
@@ -363,14 +379,13 @@ func preparePauseMemoryArtifact(
 // preparePauseMemoryArtifact: own vol, then ancestor only when it is
 // the last restore, otherwise last-restore catalog or sparse-full.
 //
-// Tier 2b — incremental(pagemap_anon) + clone of the S3 own volume.
-// Cross-node Resume never writes a local pause catalog; the imported
-// sb-*-memory disk is the restore image. Same-node Resume keeps the
-// pause catalog (tier 1/2); 2b is also the fallback if that catalog is
-// later lost. Only used when ImportedMemoryVol is still the last
-// restore (restore-base binding equals the pause id). Rollback restamps
-// restore-base and opaque resume clears it; both leave a stale import that
-// must not become a pagemap_anon dest.
+// Tier 2b — incremental(pagemap_anon) + clone of a legacy own memory volume.
+// A same-node Resume keeps the pause catalog (tier 1/2); 2b is the fallback
+// when that catalog is later lost and an older release recorded an own memory
+// disk. Only used when ImportedMemoryVol is still the last restore
+// (restore-base binding equals the pause id). Rollback restamps restore-base
+// and opaque resume clears it; both leave a stale import that must not become
+// a pagemap_anon dest.
 //
 // Tier 3 — sparse-full + fresh empty volume. The last-resort fallback when
 // even the last-restore base file is gone (e.g. fs-only cold boot, restart,
@@ -439,10 +454,9 @@ func prepareCommitMemoryArtifact(
 		return nil, "", restoreErr
 	}
 
-	// ─── Tier 2b: S3 own volume when the pause catalog is gone ────────
-	// Cross-node Resume imports onto sb-*-memory and never writes a
-	// local pause package. Same-node catalog miss uses the same volume
-	// only while it is still the last restore (see
+	// ─── Tier 2b: own memory volume when the pause catalog is gone ────
+	// A catalog miss may still leave a sandbox-private memory disk recorded by
+	// an older release. It is used only while it is still the last restore (see
 	// importedMemoryIsCurrentRestore).
 	if live, liveErr := importedSandboxMemoryForCommit(ctx, cb, backend); liveErr != nil {
 		stepLog.Warnf("memory artifact: own volume lookup failed (%v); falling back to sparse-full snapshot", liveErr)
@@ -472,7 +486,9 @@ func prepareCommitMemoryArtifact(
 
 func snapshotBaseDisappeared(err error) bool {
 	var cowErr *cubecow.CowError
-	return errors.Is(err, os.ErrNotExist) || (errors.As(err, &cowErr) && cowErr.Code == cubecow.SemNotFound)
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, storage.ErrCowObjectMissing) ||
+		(errors.As(err, &cowErr) && cowErr.Code == cubecow.SemNotFound)
 }
 
 func importedSandboxMemoryForCommit(
@@ -497,8 +513,8 @@ func importedSandboxMemoryForCommit(
 	return live, nil
 }
 
-// importedMemoryIsCurrentRestore is the Tier 2b gate. ImportedMemoryVol
-// is minted at Create/Resume (same-node clone or cross-node import).
+// importedMemoryIsCurrentRestore is the Tier 2b gate. ImportedMemoryVol is
+// recorded by an older release at Create/Resume.
 // Rollback restamps the restore base onto the rollback target and
 // leaves the import pointing at the pre-rollback disk. Opaque resume
 // clears the restore base and also leaves the vol stale. Incremental
@@ -527,12 +543,12 @@ func importedMemoryIsCurrentRestore(cb *cubeboxstore.CubeBox) bool {
 // pause binding would always fail. Instead it asks whether the imported/cloned
 // disk is still the image this VM was restored from.
 //
-// Two shapes mint that disk:
+// Two shapes minted that disk in older releases:
 //   - pause resume: the source is a pause package, and the live pause id is the
 //     restore base until this Pause replaces it;
-//   - cross-node FromSnap: the source is the customer snapshot itself and no
-//     pause package exists yet, so the disk is the live base only while the VM
-//     still sits on its launch ancestor (and has never been anywhere else).
+//   - FromSnap: the source is the customer snapshot itself and no pause package
+//     exists yet, so the disk is the live base only while the VM still sits on
+//     its launch ancestor (and has never been anywhere else).
 //
 // Restart and opaque resume leave the disk behind but replace guest memory;
 // both have an empty restoreID, so every arm rejects them.
@@ -568,10 +584,10 @@ func importedMemoryWasLivePauseBase(restoreID, priorPauseID, ancestorID string, 
 //
 // Scope matters here. The guest metrics epoch is reset to fresh_create by every
 // successful Create, and pause resume is a Create: it rebuilds the sandbox row
-// and re-mints the sandbox-private memory disk from the pause package
-// (prefetchRestoreMemoryVolURL -> CloneSandboxMemory), so the epoch's window and
-// the imported disk's lifetime start together. Within that window the reason
-// only ever moves away from rollback by another rollback.
+// and re-mints the memory restore binding from the pause package
+// (prefetchRestoreMemoryVolURL), so the epoch's window and the restore binding's
+// lifetime start together. Within that window the reason only ever moves away
+// from rollback by another rollback.
 //
 // A missing epoch (non-cubecow, or a row predating the field) means "not known
 // to be rolled back", which matches master's behaviour for the same rows.

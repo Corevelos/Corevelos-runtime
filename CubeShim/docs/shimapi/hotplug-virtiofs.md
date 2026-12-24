@@ -41,10 +41,9 @@ There is no detach RPC in v1; the mount is removed with the sandbox.
 The shim records the share only in the running process. A pause or
 snapshot taken before that process exits still sees the device. A shim
 restart, pause/resume, and create-from-snapshot rebuild the virtiofs list
-from `cube.virtiofs.volumes`, which does not contain this share. The caller
-must include the volume in that annotation on every later Create, or the
-volume is not restored. CubeMaster admission, reference counting and the
-public API are tracked separately in #2177.
+from `cube.virtiofs.volumes`, which does not contain this share. A direct
+shim caller must include the volume in that annotation on every later
+Create; CubeMaster's attach API persists the mount automatically.
 
 ## Request fields
 
@@ -55,11 +54,17 @@ public API are tracked separately in #2177.
 | `container_id` | No | Target container. Empty selects the sandbox's only container. |
 | `mount_path` | Yes | Absolute path inside the container, below `/`. Created if missing. |
 | `read_only` | No | Mount read-only in the guest and in the container. |
+| `xattr` | No | Enable virtiofs extended attributes (also enables `killpriv_v2`). Defaults to `false`. |
+| `thread_pool_size` | No | Worker threads for the virtiofs request queue (`0` = serial). |
+| `cache` | No | Cache policy: `""` or `"auto"` (default), `"always"`, `"none"`. |
+| `writeback` | No | Enable writeback caching (ignored when `read_only` or `cache` is `none`). |
+| `no_readdirplus` | No | Disable FUSE `READDIRPLUS`. Defaults to `false`. |
 
 ## Errors
 
-A failure is a ttrpc error, not a field on `HotplugVirtioFsResponse`. The
-message is `code: reason`. The code is stable; the reason is the detail.
+A failure is a ttrpc error, not a field on `HotplugVirtioFsResponse`.
+Application errors use the format `code: reason` (transport or timeout
+failures have no code).
 
 | Code | When |
 |---|---|

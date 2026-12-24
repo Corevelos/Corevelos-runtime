@@ -11,6 +11,11 @@ Collected data:
 
 - sandbox CPU, memory, and instance-count metrics exposed by Cubelet
   `/v1/metrics/resource`;
+- CubeVS network metrics exposed by Cubelet `/v1/metrics/network` (SNAT port
+  pressure, per-sandbox traffic and drops), scraped by a separate
+  `cubesandbox-network` job at a slower fixed cadence (`30s`/`10s`) because
+  the endpoint is higher-cardinality and serves at most two concurrent scrapes
+  (see [Network Metrics](../guide/network-metrics.md));
 - sandbox `stdout`/`stderr` logs under
   `/data/cubelet/log/<sandbox-id>/{stdout,stderr}`.
 
@@ -118,9 +123,8 @@ The shared log contract includes:
 
 The supported one-click and Kubernetes entry points are disabled by default.
 Enable with `ONE_CLICK_ENABLE_OBSERVABILITY=1` or
-`observability.enabled=true`. Terraform-managed observability deployment is not
-included. See the [observability guide](../guide/observability.md) for shared
-settings and installation commands.
+`observability.enabled=true`. See the [observability guide](../guide/observability.md)
+for shared settings and installation commands.
 
 ## 6. Grafana
 

@@ -95,6 +95,10 @@ class Result:
         self.extra = extra
 
     def __getitem__(self, item: str) -> Any:
+        if self.extra and item in self.extra:
+            # Prefer non-null result fields, not methods named by an extra format.
+            value = self.json_data if item == "json_data" else vars(self).get(item)
+            return self.extra[item] if value is None else value
         return getattr(self, item)
 
     @property
@@ -202,6 +206,13 @@ class SnapshotInfo:
     #: keeps their responses truthful (everything they can produce is full).
     mode: str = "full"
     expires_at: str | None = None
+    backend: str | None = None
+    remote_status: str | None = None
+
+    @property
+    def is_remote_ready(self) -> bool:
+        """Whether the remote snapshot artifact has finished replicating."""
+        return (self.remote_status or "").strip().lower() == "ready"
 
     @classmethod
     def from_dict(cls, data: dict) -> "SnapshotInfo":
@@ -210,6 +221,8 @@ class SnapshotInfo:
             names=data.get("names") or [],
             mode=data.get("mode") or "full",
             expires_at=data.get("expiresAt"),
+            backend=data.get("backend") or None,
+            remote_status=data.get("remoteStatus") or None,
         )
 
 
@@ -332,6 +345,14 @@ class SandboxInfo(dict[str, Any]):
     envd_version: str = ""
     _envd_access_token: str | None = field(default=None, repr=False)
     disk_size_mb: int | None = None
+    backend: str | None = None
+    pause_snapshot_id: str | None = None
+    pause_remote_status: str | None = None
+
+    @property
+    def is_pause_remote_ready(self) -> bool:
+        """Whether the paused sandbox's remote snapshot artifact is ready."""
+        return (self.pause_remote_status or "").strip().lower() == "ready"
 
     def __post_init__(self) -> None:
         """Populate a CubeAPI-shaped dict for directly constructed objects."""
@@ -351,6 +372,9 @@ class SandboxInfo(dict[str, Any]):
             "memoryMB": self.memory_mb,
             "envdVersion": self.envd_version,
             "diskSizeMB": self.disk_size_mb,
+            "backend": self.backend,
+            "pauseSnapshotID": self.pause_snapshot_id,
+            "pauseRemoteStatus": self.pause_remote_status,
         }
         raw.update({key: value for key, value in optional.items() if value is not None})
         dict.__init__(self, raw)
@@ -373,6 +397,9 @@ class SandboxInfo(dict[str, Any]):
             envd_version=data.get("envdVersion", ""),
             _envd_access_token=data.get("envdAccessToken"),
             disk_size_mb=data.get("diskSizeMB"),
+            backend=data.get("backend") or None,
+            pause_snapshot_id=data.get("pauseSnapshotID") or None,
+            pause_remote_status=data.get("pauseRemoteStatus") or None,
         )
         dict.clear(info)
         dict.update(info, {key: value for key, value in data.items() if key != "envdAccessToken"})

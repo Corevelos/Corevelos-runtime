@@ -52,7 +52,7 @@ interface CreateFormState {
   envVars: string;
   forbidInternet: boolean;
   // advanced
-  backend: 'xfs' | 'jfs' | 's3';
+  backend: 'xfs' | 'jfs' | 'cubestor';
   networkType: string;
   nodes: string;
   command: string;
@@ -63,6 +63,7 @@ interface CreateFormState {
   registryUsername: string;
   registryPassword: string;
   withCubeCa: boolean;
+  withCubeCaEnv: boolean;
 }
 
 const INITIAL_FORM: CreateFormState = {
@@ -88,6 +89,7 @@ const INITIAL_FORM: CreateFormState = {
   registryUsername: '',
   registryPassword: '',
   withCubeCa: true,
+  withCubeCaEnv: true,
 };
 
 /** Split a comma- or newline-separated list into a clean string array. */
@@ -159,6 +161,7 @@ function buildCreateBody(state: CreateFormState): Record<string, unknown> {
   setStr('registryUsername', state.registryUsername);
   setStr('registryPassword', state.registryPassword);
   body.with_cube_ca = state.withCubeCa;
+  body.with_cube_ca_env = state.withCubeCa ? state.withCubeCaEnv : false;
 
   return body;
 }
@@ -514,15 +517,9 @@ function CreateTemplateModal({ onClose }: CreateModalProps) {
                   >
                     <option value="xfs">{t('create.backendOptions.xfs')}</option>
                     <option value="jfs">{t('create.backendOptions.jfs')}</option>
-                    <option value="s3">{t('create.backendOptions.s3')}</option>
+                    <option value="cubestor">{t('create.backendOptions.cubestor')}</option>
                   </select>
-                  {form.backend === 's3' ? (
-                    <p className="text-xs text-amber-600 dark:text-amber-400">
-                      {t('create.backendS3DeprecatedWarning')}
-                    </p>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">{t('create.backendHint')}</p>
-                  )}
+                  <p className="text-xs text-muted-foreground">{t('create.backendHint')}</p>
                 </div>
 
                 {/* with_cube_ca */}
@@ -534,6 +531,18 @@ function CreateTemplateModal({ onClose }: CreateModalProps) {
                     onChange={(e) => update('withCubeCa', e.target.checked)}
                   />
                   <span className="text-sm">{t('create.withCubeCa')}</span>
+                </label>
+                <label
+                  className={`flex items-center gap-2 select-none ${form.withCubeCa ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}
+                >
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 rounded border"
+                    checked={form.withCubeCaEnv}
+                    disabled={!form.withCubeCa}
+                    onChange={(e) => update('withCubeCaEnv', e.target.checked)}
+                  />
+                  <span className="text-sm">{t('create.withCubeCaEnv')}</span>
                 </label>
               </div>
             )}

@@ -409,18 +409,31 @@ func UpdateSandboxNetworkPolicy(ctx context.Context, sandboxID string, cfg *cube
 // overrides are not recoverable here, so such a legacy sandbox falls back to
 // the node defaults — still better than losing DNS outright.
 func hostDNSAllowOutCIDRs(ctx context.Context) []string {
-	servers, err := netfile.ResolveEffectiveDNSServers(nil)
+	dns, err := netfile.ResolveEffectiveDNSConfig(nil)
 	if err != nil {
 		log.G(ctx).Warnf("update network policy: resolve host dns servers failed: %v", err)
 		return nil
 	}
-	cidrs := make([]string, 0, len(servers))
-	for _, server := range servers {
+	cidrs := make([]string, 0, len(dns.Servers))
+	for _, server := range dns.Servers {
 		if cidr, ok := dnsServerToCIDR(server); ok {
 			cidrs = append(cidrs, cidr)
 		}
 	}
 	return cidrs
+}
+
+// ReadSandboxActivity returns the active TAP ifindex and kernel monotonic
+// timestamp. Unsupported runtimes opt out rather than guessing from traffic.
+func ReadSandboxActivity(id string) (uint32, uint64, error) {
+	if dnm != nil && dnm.tapPlugin != nil {
+		if r, ok := dnm.tapPlugin.networkRuntime.(interface {
+			ReadSandboxActivity(string) (uint32, uint64, error)
+		}); ok {
+			return r.ReadSandboxActivity(id)
+		}
+	}
+	return 0, 0, ErrSandboxNetworkNotActive
 }
 
 // IsSandboxNetworkNotActive reports whether err means the sandbox has no active

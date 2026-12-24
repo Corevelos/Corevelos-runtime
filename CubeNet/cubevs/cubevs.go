@@ -49,9 +49,10 @@ type Params struct {
 
 // TAPDevice contains info about a TAP device.
 type TAPDevice struct {
-	IP      net.IP
-	ID      string
-	Ifindex int
+	IP           net.IP
+	ID           string
+	Ifindex      int
+	LastActiveNS uint64
 }
 
 // mvmMetadata is used to retrieve BPF map values.
@@ -68,7 +69,8 @@ type mvmMetadata struct {
 	DNSPolicyFlags uint8
 	Reserved0      [3]uint8
 	PolicyVersion  uint32
-	Reserved       [48]uint8
+	LastActiveNS   uint64
+	Reserved       [40]uint8
 }
 
 // TCDirection is used to specified attach point of a TC filter.
@@ -269,6 +271,8 @@ const (
 	MapNameAllowOutV2    = "allow_out_v2" // legacy 16-byte policy value
 	MapNameAllowOutV3    = "allow_out_v3" // current 16-byte policy value
 	MapNameDenyOut       = "deny_out"
+	MapNameGlobalDenyOut = "global_deny_out"
+	MapNameDNSLearnIPChk = "dns_learn_ipchk"
 	MapNameDNSAllow      = "dns_allow"    // legacy 8-byte DNS value
 	MapNameDNSAllowV2    = "dns_allow_v2" // current 40-byte DNS value
 	MapNameDNSQueryTrack = "dns_query_track"
@@ -300,6 +304,8 @@ const (
 	globalNameCubeL7MarkHTTP       = "cube_l7_mark_http"
 	globalNameCubeL7MarkHTTPS      = "cube_l7_mark_https"
 	globalNameCubeL7MarkMask       = "cube_l7_mark_mask"
+	globalNameCubeProbeMark        = "cube_probe_mark"
+	globalNameCubeProbeMarkMask    = "cube_probe_mark_mask"
 	// for TC.
 	tcFlagDirectAction        = 1
 	tcFilterHandle            = 1

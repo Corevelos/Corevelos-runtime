@@ -280,6 +280,9 @@ struct Metrics {
     nbd_accepted: AtomicU64,
     nbd_current: AtomicU64,
     nbd_handshake_rejected: AtomicU64,
+    nvme_handshake_rejected: AtomicU64,
+    control_rejected: AtomicU64,
+    ublk_control_rejected: AtomicU64,
     nbd: Family,
     backend: Family,
     backend_opens: AtomicU64,
@@ -290,6 +293,9 @@ static METRICS: Metrics = Metrics {
     nbd_accepted: AtomicU64::new(0),
     nbd_current: AtomicU64::new(0),
     nbd_handshake_rejected: AtomicU64::new(0),
+    nvme_handshake_rejected: AtomicU64::new(0),
+    control_rejected: AtomicU64::new(0),
+    ublk_control_rejected: AtomicU64::new(0),
     nbd: Family::new(),
     backend: Family::new(),
     backend_opens: AtomicU64::new(0),
@@ -351,13 +357,39 @@ pub fn connection_closed() {
         });
 }
 
-pub fn handshake_rejected() {
-    if !metrics_enabled() {
-        return;
-    }
+pub fn handshake_rejected() -> u64 {
     METRICS
         .nbd_handshake_rejected
-        .fetch_add(1, Ordering::Relaxed);
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+
+pub fn nvme_handshake_rejected() -> u64 {
+    METRICS
+        .nvme_handshake_rejected
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+
+pub fn control_rejected() -> u64 {
+    METRICS.control_rejected.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+#[cfg(test)]
+pub fn control_rejected_total() -> u64 {
+    METRICS.control_rejected.load(Ordering::Relaxed)
+}
+
+pub fn ublk_control_rejected() -> u64 {
+    METRICS
+        .ublk_control_rejected
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+
+#[cfg(test)]
+pub fn ublk_control_rejected_total() -> u64 {
+    METRICS.ublk_control_rejected.load(Ordering::Relaxed)
 }
 
 pub fn record_nbd(
@@ -412,6 +444,52 @@ pub fn record_nbd(
         debug(format_args!(
             "nbd {} export {export} offset {offset} len {len} {}us errno {errno}",
             nbd_op(cmd),
+            elapsed.as_micros()
+        ));
+    }
+}
+
+/// Record one non-NBD frontend request (e.g. ublk) against per-volume stats.
+/// `op_slot` indexes `stats::FRONTEND_OPS`: 0=read, 1=write, 2=flush, 3=zero, 4=other.
+pub fn record_frontend(
+    frontend: &'static str,
+    volume: &VolumeStats,
+    op_slot: usize,
+    offset: u64,
+    len: u32,
+    elapsed: Duration,
+    errno: i32,
+) {
+    if !metrics_enabled() {
+        return;
+    }
+    let slot = op_slot.min(stats::FRONTEND_OPS.len() - 1);
+    let lat = bucket(elapsed);
+    volume.frontend_ops[slot].fetch_add(1, Ordering::Relaxed);
+    volume.frontend_latency[lat].fetch_add(1, Ordering::Relaxed);
+    if slot == 0 && errno == 0 {
+        volume
+            .frontend_read_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
+    } else if slot == 1 && errno == 0 {
+        volume
+            .frontend_written_bytes
+            .fetch_add(len as u64, Ordering::Relaxed);
+    }
+    if errno != 0 {
+        volume.frontend_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    let export = volume.name.as_str();
+    let op_name = stats::FRONTEND_OPS[slot];
+    if elapsed >= SLOW {
+        volume.frontend_slow.fetch_add(1, Ordering::Relaxed);
+        warn(format_args!(
+            "slow {frontend} {op_name} export {export} offset {offset} len {len} {}us errno {errno}",
+            elapsed.as_micros()
+        ));
+    } else {
+        debug(format_args!(
+            "{frontend} {op_name} export {export} offset {offset} len {len} {}us errno {errno}",
             elapsed.as_micros()
         ));
     }
@@ -597,6 +675,22 @@ pub fn render() -> String {
         "cubestor_nbd_handshake_rejected_total",
         METRICS.nbd_handshake_rejected.load(Ordering::Relaxed),
     );
+    counter(
+        &mut out,
+        "cubestor_nvme_handshake_rejected_total",
+        METRICS.nvme_handshake_rejected.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_control_rejected_total",
+        METRICS.control_rejected.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_ublk_control_rejected_total",
+        METRICS.ublk_control_rejected.load(Ordering::Relaxed),
+    );
+    out.push_str("# TYPE cubestor_nbd_requests_total counter\n");
     for cmd in [0, 1, 2, 3, 5, 6, 7, 8] {
         let name = if cmd == 8 { "other" } else { nbd_op(cmd) };
         counter_label(
@@ -633,6 +727,7 @@ pub fn render() -> String {
         &METRICS.nbd.latency,
     );
 
+    out.push_str("# TYPE cubestor_backend_ops_total counter\n");
     for op in [
         BackendOp::Read,
         BackendOp::Write,
@@ -709,6 +804,21 @@ pub fn control_snapshot(export: Option<&str>) -> Result<String, String> {
         &mut out,
         "handshake_rejected",
         METRICS.nbd_handshake_rejected.load(Ordering::Relaxed),
+    );
+    kv(
+        &mut out,
+        "nvme_handshake_rejected",
+        METRICS.nvme_handshake_rejected.load(Ordering::Relaxed),
+    );
+    kv(
+        &mut out,
+        "control_rejected",
+        METRICS.control_rejected.load(Ordering::Relaxed),
+    );
+    kv(
+        &mut out,
+        "ublk_control_rejected",
+        METRICS.ublk_control_rejected.load(Ordering::Relaxed),
     );
     emit_nbd_family(&mut out, "nbd", &METRICS.nbd);
     emit_backend_family(&mut out, "backend", &METRICS.backend);
@@ -902,6 +1012,9 @@ fn counter_label(out: &mut String, name: &str, label: &str, label_value: &str, v
 
 fn latency(out: &mut String, name: &str, buckets: &[AtomicU64; 5]) {
     const BOUNDS: [&str; 5] = ["0.0001", "0.001", "0.01", "0.1", "+Inf"];
+    out.push_str("# TYPE ");
+    out.push_str(name);
+    out.push_str(" histogram\n");
     let mut cumulative = 0u64;
     for (bound, cell) in BOUNDS.iter().zip(buckets.iter()) {
         cumulative += cell.load(Ordering::Relaxed);
@@ -916,6 +1029,81 @@ fn latency(out: &mut String, name: &str, buckets: &[AtomicU64; 5]) {
     out.push_str("_count ");
     out.push_str(&cumulative.to_string());
     out.push('\n');
+}
+
+pub struct MetricsServer {
+    addr: std::net::SocketAddr,
+    stop: std::sync::Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MetricsServer {
+    pub fn start(addr: std::net::SocketAddr) -> io::Result<Self> {
+        let listener = std::net::TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
+        let bound = listener.local_addr()?;
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("cubestor-metrics".into())
+            .spawn(move || {
+                use std::io::Read as _;
+                while !stop_flag.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut req = [0u8; 512];
+                    let n = stream.read(&mut req).unwrap_or(0);
+                    let first_line = std::str::from_utf8(&req[..n])
+                        .ok()
+                        .and_then(|s| s.lines().next())
+                        .unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    if path == "/metrics" || path.starts_with("/metrics?") {
+                        let body = render();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(body.as_bytes());
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            })?;
+        Ok(Self {
+            addr: bound,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for MetricsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 pub fn refresh_stats() {
@@ -997,6 +1185,19 @@ mod tests {
         assert!(text.contains("cubestor_nbd_requests_total{op=\"read\"} "));
         assert!(text.contains("cubestor_nbd_request_latency_seconds_bucket{le=\"0.0001\"} "));
         assert!(text.contains("cubestor_backend_ops_total{op=\"read\"}"));
+    }
+
+    #[test]
+    fn metrics_http_server_serves_prometheus_text() {
+        use std::io::Read as _;
+        let srv = MetricsServer::start("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut conn = std::net::TcpStream::connect(srv.local_addr()).unwrap();
+        conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.contains("cubestor_nbd_connections_current "), "{resp}");
     }
 
     #[test]

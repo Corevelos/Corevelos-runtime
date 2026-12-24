@@ -77,6 +77,11 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 	}
 	defer unlock()
 
+	if s.resumeRollbackPending(sandboxID) {
+		s.setResumeRollbackPending(rsp.Ret, sandboxID)
+		return rsp, restartStop, nil
+	}
+
 	old, err := s.cubeboxMgr.cubeboxManger.Get(ctx, sandboxID)
 	if err != nil || old == nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
@@ -213,6 +218,11 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		return rsp, restartCreateFailed, nil
 	}
 	s.noteRestartSuccess(sandboxID)
+	if s.idle != nil {
+		if restarted, getErr := s.cubeboxMgr.cubeboxManger.Get(createCtx, sandboxID); getErr == nil && restarted != nil {
+			s.idle.TransferToRestarted(old, restarted)
+		}
+	}
 	log.G(ctx).Infof("restarted sandbox %s", sandboxID)
 	return rsp, restartOK, nil
 }

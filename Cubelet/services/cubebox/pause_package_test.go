@@ -6,6 +6,9 @@ package cubebox
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,9 +16,159 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	volumeplugin "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
+	"google.golang.org/protobuf/proto"
 )
+
+func TestBuildPauseSandboxSpecStampsRestoreVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version string
+	}{
+		{name: "no annotations"},
+		{name: "legacy version", version: "v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := &cubeboxstore.CubeBox{}
+			if tc.version != "" {
+				sb.Annotations = map[string]string{constants.MasterAnnotationAppSnapshotVersion: tc.version}
+			}
+
+			packed := buildPauseSandboxSpec(sb, "req-pause")
+			require.Equal(t, constants.AppSnapshotVersionV2, packed.GetAnnotations()[constants.MasterAnnotationAppSnapshotVersion])
+			require.Equal(t, tc.version, sb.Annotations[constants.MasterAnnotationAppSnapshotVersion])
+		})
+	}
+}
+
+func TestExpandPausePackageSelectsCurrentRestoreFormat(t *testing.T) {
+	for _, tc := range []struct {
+		backend string
+		version string
+	}{
+		{cow.BackendXFS, ""},
+		{cow.BackendXFS, "v1"},
+		{cow.BackendXFS, "v2"},
+		{cow.BackendJFS, ""},
+		{cow.BackendJFS, "v1"},
+		{cow.BackendJFS, "v2"},
+	} {
+		backend, version := tc.backend, tc.version
+		t.Run(backend+"/packed version "+version, func(t *testing.T) {
+			entry := &storage.SnapshotCatalogEntry{
+				SnapshotID:   "snap-pause-format-" + version,
+				SnapshotPath: t.TempDir(),
+				Kind:         storage.CatalogKindPauseSnapshot,
+			}
+			require.NoError(t, storage.WriteSnapshotCatalogFor(backend, entry))
+			t.Cleanup(func() { storage.DeleteSnapshotCatalogFor(backend, entry.SnapshotID) })
+			packed := &cubebox.RunCubeSandboxRequest{
+				InstanceType: cubebox.InstanceType_cubebox.String(),
+				Annotations: map[string]string{
+					cubebox.AnnotationPluginVolumeSources: `[{"name":"dataset","driver":"test-driver","private_data":"packed-source"}]`,
+				},
+				Volumes: []*cubebox.Volume{{Name: "dataset", VolumeSource: &cubebox.VolumeSource{
+					PluginVolume: &volumeplugin.PluginVolumeSource{Driver: "test-driver"},
+				}}},
+				Containers: []*cubebox.ContainerConfig{{Name: "main", Resources: &cubebox.Resource{Cpu: "1", Mem: "512Mi"},
+					VolumeMounts: []*cubebox.VolumeMounts{{Name: "dataset", ContainerPath: "/data", Readonly: true}}}},
+			}
+			if version != "" {
+				packed.Annotations[constants.MasterAnnotationAppSnapshotVersion] = version
+			}
+			require.NoError(t, writePauseSandboxSpec(entry.MetaDir, packed))
+			specPath := filepath.Join(entry.MetaDir, pauseSandboxSpecFileName)
+			before, err := os.ReadFile(specPath)
+			require.NoError(t, err)
+			const freshSources = `[{"name":"dataset","driver":"test-driver","private_data":"fresh-source"}]`
+			req := &cubebox.RunCubeSandboxRequest{RequestID: "resume-format", Annotations: map[string]string{
+				constants.MasterAnnotationPauseSnapshotID:  entry.SnapshotID,
+				constants.MasterAnnotationDesiredSandboxID: "sandbox-format",
+				constants.MasterAnnotationStorageBackend:   backend,
+				cubebox.AnnotationPluginVolumeSources:      freshSources,
+			}}
+			require.NoError(t, expandPauseSnapshotPackage(req))
+			flow := &workflow.CreateContext{ReqInfo: req}
+			require.True(t, flow.IsCubeboxV2(), "a validated CoW pause package must use the catalog-aware restore path")
+			require.True(t, flow.IsPauseResume())
+			require.True(t, flow.WantsSnapshotRestore())
+			snapshotID, ok := flow.GetSnapshotTemplateID()
+			require.True(t, ok)
+			require.Equal(t, entry.SnapshotID, snapshotID)
+			require.Equal(t, "resume-format", req.GetRequestID())
+			require.Equal(t, "sandbox-format", resumeFromPauseSandboxID(req))
+			require.Equal(t, backend, req.GetBackend())
+			require.Equal(t, freshSources, req.GetAnnotations()[cubebox.AnnotationPluginVolumeSources])
+			require.Len(t, req.Volumes, 1)
+			require.Equal(t, "dataset", req.Volumes[0].Name)
+			require.Equal(t, packed.Containers[0].VolumeMounts, req.Containers[0].VolumeMounts)
+			after, err := os.ReadFile(specPath)
+			require.NoError(t, err)
+			require.Equal(t, before, after, "normalizing the internal request must not rewrite the captured package")
+		})
+	}
+}
+
+func TestExpandPausePackageRejectsInvalidPackageWithoutMutation(t *testing.T) {
+	for _, failure := range []string{"missing catalog", "wrong kind", "missing spec", "invalid spec", "empty containers"} {
+		t.Run(failure, func(t *testing.T) {
+			snapshotID := "snap-pause-invalid-" + strings.ReplaceAll(failure, " ", "-")
+			if failure != "missing catalog" {
+				entry := &storage.SnapshotCatalogEntry{SnapshotID: snapshotID, Kind: storage.CatalogKindPauseSnapshot}
+				if failure == "wrong kind" {
+					entry.Kind = storage.CatalogKindRuntimeSnapshot
+				}
+				seedCatalogForTest(t, entry)
+				if failure != "missing spec" {
+					body := []byte(`{"containers":[{"name":"main"}]}`)
+					if failure == "invalid spec" {
+						body = []byte(`{invalid`)
+					} else if failure == "empty containers" {
+						body = []byte(`{}`)
+					}
+					require.NoError(t, os.WriteFile(filepath.Join(entry.MetaDir, pauseSandboxSpecFileName), body, 0o644))
+				}
+			}
+			req := &cubebox.RunCubeSandboxRequest{RequestID: "resume-invalid", Annotations: map[string]string{
+				constants.MasterAnnotationPauseSnapshotID: snapshotID,
+				constants.MasterAnnotationStorageBackend:  cow.BackendXFS,
+			}}
+			before := proto.Clone(req)
+			require.Error(t, expandPauseSnapshotPackage(req))
+			require.True(t, proto.Equal(before, req), "failed expansion changed the thin request")
+		})
+	}
+}
+
+func TestExpandPausePackageLeavesOrdinaryCreateUnchanged(t *testing.T) {
+	req := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{constants.MasterAnnotationAppSnapshotVersion: "v1"}}
+	before := proto.Clone(req)
+	require.NoError(t, expandPauseSnapshotPackage(req))
+	require.True(t, proto.Equal(before, req), "ordinary Create must keep its original format")
+}
+
+func TestPauseRestoreBindingSelectsCurrentRestoreFormat(t *testing.T) {
+	for _, version := range []string{"", "v1", "v2"} {
+		t.Run("packed version "+version, func(t *testing.T) {
+			thin := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
+				constants.MasterAnnotationDesiredSandboxID: "sb-1",
+			}}
+			packed := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
+				constants.MasterAnnotationAppSnapshotVersion: version,
+			}}
+			pauseRestoreBindingFrom(thin, "snap-format", cow.BackendXFS).applyTo(packed)
+
+			flow := &workflow.CreateContext{ReqInfo: packed}
+			assert.True(t, flow.IsCubeboxV2())
+			assert.Equal(t, "sb-1", packed.Annotations[constants.MasterAnnotationDesiredSandboxID])
+			assert.Equal(t, cow.BackendXFS, packed.Annotations[constants.MasterAnnotationStorageBackend])
+		})
+	}
+}
 
 func TestResumeFromPauseSandboxID(t *testing.T) {
 	assert.Empty(t, resumeFromPauseSandboxID(nil))
@@ -91,20 +244,16 @@ func TestBuildPauseSandboxSpecIncludesNetworkRecreateFields(t *testing.T) {
 }
 
 // Expanding a Resume replaces the whole request with the packed spec, which
-// knows nothing about where this restore reads its storage from. Losing
-// remote_uuids sends the rootfs path down the clone branch, and cross-node
-// there is no snapshot on this node to clone from.
+// knows nothing about where this restore reads its storage from.
 func TestPauseRestoreBindingSurvivesPackedSpecSwap(t *testing.T) {
 	thin := &cubebox.RunCubeSandboxRequest{
 		RequestID: "req-1",
-		Backend:   "s3",
+		Backend:   cow.BackendJFS,
 		Annotations: map[string]string{
-			constants.MasterAnnotationDesiredSandboxID:    "sb-1",
-			constants.MasterAnnotationSnapshotRemoteUUIDs: `{"rootfs":"r1","memory":"m1","metadata":"d1"}`,
-			constants.MasterAnnotationSnapshotCrossNode:   "true",
+			constants.MasterAnnotationDesiredSandboxID: "sb-1",
 		},
 	}
-	binding := pauseRestoreBindingFrom(thin, "snap-1", "s3")
+	binding := pauseRestoreBindingFrom(thin, "snap-1", cow.BackendJFS)
 
 	packed := &cubebox.RunCubeSandboxRequest{
 		Containers: []*cubebox.ContainerConfig{{Id: "c1", Name: "main"}},
@@ -122,26 +271,10 @@ func TestPauseRestoreBindingSurvivesPackedSpecSwap(t *testing.T) {
 	assert.Equal(t, "sb-1", req.Annotations[constants.MasterAnnotationDesiredSandboxID])
 	assert.Equal(t, "snap-1", req.Annotations[constants.MasterAnnotationPauseSnapshotID])
 	assert.Equal(t, "snap-1", req.Annotations[constants.MasterAnnotationRuntimeSnapshotID])
-	assert.Equal(t, "s3", req.Annotations[constants.MasterAnnotationStorageBackend])
-	assert.Equal(t, "s3", req.Backend)
-	assert.Equal(t, `{"rootfs":"r1","memory":"m1","metadata":"d1"}`,
-		req.Annotations[constants.MasterAnnotationSnapshotRemoteUUIDs])
-	assert.Equal(t, "true", req.Annotations[constants.MasterAnnotationSnapshotCrossNode])
+	assert.Equal(t, cow.BackendJFS, req.Annotations[constants.MasterAnnotationStorageBackend])
+	assert.Equal(t, cow.BackendJFS, req.Backend)
 	assert.Equal(t, "tpl-T", req.Annotations[constants.MasterAnnotationLaunchMemorySnapshotID])
 	assert.NotEmpty(t, req.Annotations[constants.MasterAnnotationRuntimeSnapshotAttachedAt])
-}
-
-// A same-node Resume must not come out looking cross-node, or the rootfs
-// path would attach the package instead of cloning it.
-func TestPauseRestoreBindingKeepsSameNodeResumeLocal(t *testing.T) {
-	thin := &cubebox.RunCubeSandboxRequest{
-		Annotations: map[string]string{
-			constants.MasterAnnotationSnapshotRemoteUUIDs: `{"rootfs":"r1"}`,
-		},
-	}
-	req := &cubebox.RunCubeSandboxRequest{}
-	pauseRestoreBindingFrom(thin, "snap-1", "s3").applyTo(req)
-	assert.Empty(t, req.Annotations[constants.MasterAnnotationSnapshotCrossNode])
 }
 
 func TestPauseRestoreRequiresFreshSourcesForAllPluginVolumes(t *testing.T) {
@@ -295,4 +428,68 @@ func TestBuildPauseSandboxSpecKeepsContainerLivenessProbe(t *testing.T) {
 	assert.Equal(t, int32(8080), saved.GetProbeHandler().GetHttpGet().GetPort())
 	assert.Equal(t, int32(30), saved.GetInitialDelaySecond())
 	assert.Equal(t, int32(3), saved.GetFailureThreshold())
+}
+
+func TestPauseRestoreBindingPreservesAndStripsIdleAnnotations(t *testing.T) {
+	t.Parallel()
+
+	// 1. Incoming Resume idle annotations replace stale pre-pause values packed in sandbox_spec.json.
+	incoming := &cubebox.RunCubeSandboxRequest{
+		RequestID: "req-resume-1",
+		Annotations: map[string]string{
+			constants.MasterAnnotationDesiredSandboxID: "sb-1",
+			idlePolicyKey:         "pol-new",
+			idleTimeoutSecondsKey: "8",
+		},
+	}
+	b := pauseRestoreBindingFrom(incoming, "snap-1", "xfs")
+	packed := &cubebox.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			idlePolicyKey:         "pol-old",
+			idleTimeoutSecondsKey: "-1",
+		},
+	}
+	b.applyTo(packed)
+	assert.Equal(t, "pol-new", packed.Annotations[idlePolicyKey])
+	assert.Equal(t, "8", packed.Annotations[idleTimeoutSecondsKey])
+
+	// 2. When Resume omits idle annotations (e.g. rolling upgrade), stale packed values are removed.
+	incomingNoIdle := &cubebox.RunCubeSandboxRequest{
+		RequestID: "req-resume-2",
+		Annotations: map[string]string{
+			constants.MasterAnnotationDesiredSandboxID: "sb-1",
+		},
+	}
+	b2 := pauseRestoreBindingFrom(incomingNoIdle, "snap-1", "xfs")
+	packed2 := &cubebox.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			idlePolicyKey:         "pol-old",
+			idleTimeoutSecondsKey: "-1",
+		},
+	}
+	b2.applyTo(packed2)
+	_, hasPol := packed2.Annotations[idlePolicyKey]
+	_, hasTimeout := packed2.Annotations[idleTimeoutSecondsKey]
+	assert.False(t, hasPol, "stale packed policy_id must be stripped when absent from Resume")
+	assert.False(t, hasTimeout, "stale packed timeout_seconds must be stripped when absent from Resume")
+}
+
+func TestBuildPauseSandboxSpecStripsIdleAnnotations(t *testing.T) {
+	sb := &cubeboxstore.CubeBox{
+		Metadata: cubeboxstore.Metadata{
+			ID:        "sb-idle",
+			SandboxID: "sb-idle",
+			Annotations: map[string]string{
+				"kept":                "v",
+				idlePolicyKey:         "pol-old",
+				idleTimeoutSecondsKey: "-1",
+				idleNodeKey:           "node-old",
+			},
+		},
+	}
+	got := buildPauseSandboxSpec(sb, "req-pause")
+	assert.Equal(t, "v", got.Annotations["kept"])
+	assert.NotContains(t, got.Annotations, idlePolicyKey)
+	assert.NotContains(t, got.Annotations, idleTimeoutSecondsKey)
+	assert.NotContains(t, got.Annotations, idleNodeKey)
 }

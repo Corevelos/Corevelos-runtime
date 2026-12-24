@@ -17,6 +17,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"gorm.io/gorm"
 )
 
 // Template replica backfill sweep.
@@ -45,7 +46,9 @@ import (
 type backfillDefinition struct {
 	TemplateID       string `gorm:"column:template_id"`
 	InstanceType     string `gorm:"column:instance_type"`
+	StorageBackend   string `gorm:"column:storage_backend"`
 	RootfsArtifactID string `gorm:"column:rootfs_artifact_id"`
+	RequestJSON      string `gorm:"column:request_json"`
 }
 
 // Seams so the orchestration is testable without a database or live nodes.
@@ -54,8 +57,8 @@ var (
 		var defs []backfillDefinition
 		err := store.db.WithContext(ctx).
 			Table(constants.TemplateDefinitionTableName).
-			Select("template_id, instance_type, rootfs_artifact_id").
-			Where("status = ?", StatusReady).
+			Select("template_id, instance_type, storage_backend, rootfs_artifact_id, request_json").
+			Where("status = ? AND (origin_sandbox_id = '' OR origin_sandbox_id IS NULL)", StatusReady).
 			Limit(limit).
 			Find(&defs).Error
 		return defs, err
@@ -63,9 +66,16 @@ var (
 	backfillLatestJob = func(ctx context.Context, templateID string) (*models.TemplateImageJob, error) {
 		return getLatestCreateRedoImageJobByTemplateIDTx(store.db.WithContext(ctx), templateID)
 	}
+	backfillPlacementScope = func(ctx context.Context, templateID string) ([]string, error) {
+		records, err := listCreateRedoImageJobsByTemplateIDTx(store.db.WithContext(ctx), templateID)
+		if err != nil {
+			return nil, err
+		}
+		return placementScopeFromJobs(ctx, templateID, records), nil
+	}
 	backfillArtifact        = getRootfsArtifactByID
 	backfillReplicas        = ListReplicas
-	backfillResolveNodes    = resolveTemplateNodes
+	backfillResolveNodes    = resolveBackfillNodes
 	backfillDistribute      = distributeRootfsArtifactToNodes
 	backfillPlacements      = listArtifactNodePlacements
 	backfillCreateReplica   = createReplicaOnNode
@@ -73,6 +83,78 @@ var (
 	backfillGetDefinition   = GetDefinition
 	backfillCleanupReplicas = cleanupTemplateReplicasOnNodes
 )
+
+// placementScopeFromJobs derives where a redone template belongs from its
+// create/redo jobs, newest first: the latest create's scope plus the nodes of
+// every READY redo after it. In-flight or failed redo jobs are ignored so an
+// incomplete redo cannot widen the template's backfill scope early. A create
+// without a scope — or a READY --all-nodes redo whose stored scope is empty —
+// means every in-scope node (nil). Without a usable create (none on record, or
+// its request no longer decodes) the redo scopes alone are used, so a scoped
+// template does not widen to the whole fleet; an undecodable create still ends
+// the walk, so redos before it do not count. Any row that does not decode is
+// logged and skipped: the scope only narrows targets, so one bad historical
+// row must not block backfill for good.
+func placementScopeFromJobs(ctx context.Context, templateID string, records []models.TemplateImageJob) []string {
+	var redoScopes [][]string
+	for _, record := range records {
+		isCreate := strings.EqualFold(record.Operation, JobOperationCreate)
+		if !isCreate && record.Status != "" && !strings.EqualFold(record.Status, JobStatusReady) {
+			continue
+		}
+		req, err := unmarshalTemplateImageJobRequest(record.RequestJSON)
+		if err != nil {
+			log.G(ctx).Warnf("template replica backfill: skip undecodable %s job %s in placement scope, template=%s err=%v",
+				strings.ToLower(record.Operation), record.JobID, templateID, err)
+			if isCreate {
+				break
+			}
+			continue
+		}
+		if !isCreate {
+			if len(req.DistributionScope) == 0 {
+				// Explicit --all-nodes redo cleared the template's scope.
+				return nil
+			}
+			redoScopes = append(redoScopes, req.DistributionScope)
+			continue
+		}
+		if len(req.DistributionScope) == 0 {
+			return nil
+		}
+		return mergeScopes(append([][]string{req.DistributionScope}, reverseScopes(redoScopes)...))
+	}
+	return mergeScopes(reverseScopes(redoScopes))
+}
+
+// mergeScopes unions scopes in order, trimming blanks and duplicates. Nil
+// when nothing is left.
+func mergeScopes(scopes [][]string) []string {
+	seen := make(map[string]struct{})
+	var merged []string
+	for _, scope := range scopes {
+		for _, item := range scope {
+			if item = strings.TrimSpace(item); item == "" {
+				continue
+			}
+			if _, ok := seen[item]; ok {
+				continue
+			}
+			seen[item] = struct{}{}
+			merged = append(merged, item)
+		}
+	}
+	return merged
+}
+
+// reverseScopes turns the newest-first redo scopes into chronological order.
+func reverseScopes(scopes [][]string) [][]string {
+	out := make([][]string, 0, len(scopes))
+	for i := len(scopes) - 1; i >= 0; i-- {
+		out = append(out, scopes[i])
+	}
+	return out
+}
 
 // reconcileTemplateReplicaBackfill pushes READY templates to healthy nodes
 // that lack a READY replica. Runs inside the image-job reconcile pass.
@@ -98,8 +180,20 @@ func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 // backfillTemplateReplicas distributes one template's artifact to the
 // healthy in-scope nodes that do not already hold a READY replica.
 func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error {
+	// Cubestor templates tagged with a shared image volume store the ext4
+	// image inside Cubestor's shared baseline rather than per-node local
+	// ext4 files, so non-builder nodes need no CreateImage backfill.
+	if requestJSONUsesSharedImageVolume(def.RequestJSON) {
+		return nil
+	}
 	job, err := backfillLatestJob(ctx, def.TemplateID)
 	if err != nil {
+		// Converted cubestor templates without a shared-image ext4 request
+		// have no create/redo job row to reconstruct from; skip instead of
+		// failing every backfill sweep.
+		if errors.Is(err, gorm.ErrRecordNotFound) && constants.IsCubestorBackend(def.StorageBackend) {
+			return nil
+		}
 		// No create/redo job: the definition predates job bookkeeping or the
 		// job rows were cleaned. Nothing to derive the original request from,
 		// so there is no safe way to reconstruct the distribution input.
@@ -125,6 +219,17 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 	req, err := unmarshalTemplateImageJobRequest(job.RequestJSON)
 	if err != nil {
 		return fmt.Errorf("decode job request snapshot: %w", err)
+	}
+	// A redo persists the nodes it rebuilt on as its scope. That is a
+	// one-off target list, not the template's placement: keeping it alone
+	// would stop every node that joins after the redo from being backfilled.
+	// Dropping it would lose the nodes a redo moved the template to.
+	if strings.EqualFold(job.Operation, JobOperationRedo) {
+		scope, scopeErr := backfillPlacementScope(ctx, def.TemplateID)
+		if scopeErr != nil {
+			return fmt.Errorf("load placement scope: %w", scopeErr)
+		}
+		req.DistributionScope = scope
 	}
 	// A shared-remote template (jfs, cubestor) is one package on the volume every
 	// node mounts: non-builder nodes never hold their own replica, so replica

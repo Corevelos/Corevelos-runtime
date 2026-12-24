@@ -115,6 +115,25 @@ requests hit the proxy via `CUBE_PROXY_NODE_IP=127.0.0.1`). Override the image
 with `SDK_E2E_MASK_HOST_TEMPLATE_IMAGE` or `CUBE_TEMPLATE_E2E_IMAGE` if needed.
 The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
 
+### Network policy prerequisites
+
+- For domain tests, the guest must reach its resolver on TCP/UDP 53 even
+  under default deny. Both default and custom IPv4 resolvers get sandbox
+  exceptions for both protocols, subject to global policy. When
+  `common.dns_learn_server_ip_check_enabled` is on, DNS learning also
+  requires that static `(resolver, 53, UDP)` `/56` grant; a `/32` allow
+  restores UDP/53 without authorizing learning. See
+  [network policy](../../../docs/guide/network-policy.md#platform-global-egress-policy).
+- Choose probe destinations (including resolved IPs) outside node-local
+  `operator_allow_out` and any enabled `global_deny_out` ranges so node policy
+  does not override the expected sandbox verdict. Enabled `global_deny_out`
+  overrides sandbox allows, and `operator_allow_out` overrides sandbox denies.
+- IP protocol isolation tests bind TCP and UDP to the same ephemeral port
+  on the test host, independent of DNS grants. Set `SDK_E2E_NODE_IP` to a
+  local address if the default route's source address is unsuitable. Allow
+  ephemeral ports and ICMP echo from the control sandbox. The tests verify
+  connectivity before creating a restricted sandbox and never change global policy.
+
 ## Quick Start
 
 ```bash
@@ -185,8 +204,8 @@ pytest --run-e2e -m "smoke or p0" --sdk-e2e-backends=cubesandbox
 # Daily dual-SDK compatibility
 SDK_E2E_BACKENDS=e2b,cubesandbox pytest --run-e2e -m "p0 or p1"
 
-# Platform lifecycle regression (cube-proxy + lifecycle manager)
-SDK_E2E_PLATFORM_LIFECYCLE=true pytest --run-e2e -k lifecycle -m "p1 and slow"
+# Platform lifecycle regression (node idle timeout and traffic-triggered wake)
+SDK_E2E_PLATFORM_LIFECYCLE=true pytest --run-e2e -m platform_lifecycle
 
 # Volume plugin regression (default S3 + MinIO; cubesandbox >= 0.6.0).
 # Includes v2 checks: CubeAPI/CubeMaster/Cubelet >= 0.8.0 + private_data-capable plugin.
@@ -228,20 +247,19 @@ Run platform-managed lifecycle cases (`auto-pause`, `auto-resume`, and
 `auto-kill`):
 
 ```bash
-# Required opt-in for the four slow cases in test_auto_lifecycle.py.
+# Run slow idle timeout and wake cases.
 export SDK_E2E_PLATFORM_LIFECYCLE=true
 
-# Recommended so preflight can probe CubeProxy admin heartbeat.
+# Optional if sandbox hostnames resolve directly to CubeProxy.
 export CUBE_PROXY_NODE_IP=<cube-proxy-node-ip>
 
 pytest --run-e2e --sdk-e2e-trace \
   cases/lifecycle/test_auto_lifecycle.py
 ```
 
-These cases are skipped unless `SDK_E2E_PLATFORM_LIFECYCLE=true` is set because
-they depend on the full platform chain: CubeProxy, Redis, cube-lifecycle-manager,
-CubeMaster, and Cubelet. They also require a `READY` template on all target
-compute nodes. To run only one case:
+Run these cases on compute nodes with working inbound activity observation and a
+`READY` template. Wake scenarios also require a working CubeProxy data path.
+Once enabled, missing transitions fail the test. To run only one case:
 
 ```bash
 pytest --run-e2e --sdk-e2e-trace \
@@ -466,11 +484,9 @@ Optional:
 - `SDK_E2E_PLATFORM_LIFECYCLE_IDLE_TIMEOUT`: idle timeout in seconds for
   platform lifecycle cases. Defaults to `30`.
 - `SDK_E2E_PLATFORM_LIFECYCLE_WAIT_MARGIN`: extra seconds to wait after the
-  idle timeout for the lifecycle sweeper. Defaults to `20`.
+  idle timeout for policy synchronization and observation. Defaults to `20`.
 - `SDK_E2E_PLATFORM_LIFECYCLE_POLL_TIMEOUT`: extra polling window after the
   initial wait. Defaults to `45`.
-- `CUBE_PROXY_ADMIN_PORT`: CubeProxy admin port used by the lifecycle probe.
-  Defaults to `8082`.
 - `SDK_E2E_MCP_TEMPLATE_ID`: template ID or alias for `cases/mcp`, built from
   `examples/mcp-gateway/template/Dockerfile`. Defaults to `mcp-gateway`. `cases/mcp`
   is skipped when the template does not exist.
@@ -496,6 +512,9 @@ Optional:
   `SDK_E2E_VOLUME_PLUGIN_BIN` (default
   `/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-s3`) and
   `SDK_E2E_VOLUME_BASE_DIR` (default `/data/cube-shared/volume`).
+  If Cubelet's `state` directory differs from `/data/cubelet/state`, set
+  `SDK_E2E_CUBELET_STATE_DIR` to match it. The simulated reboot temporarily
+  overlays its `.boot_id` in Cubelet's mount namespace to preserve live tasks.
 - `SDK_E2E_RESTART_POLICY_WAIT`: seconds to wait for one restart-status
   transition. Defaults to `300`.
 
@@ -520,9 +539,7 @@ sandbox creation. It checks:
   `ready`, `active`, or `available`.
 
 Preflight failures are recorded as `preflight_failed` and stop the run early with
-a single diagnostic message. When `SDK_E2E_PLATFORM_LIFECYCLE=true`, preflight also
-probes CubeProxy admin health (`heartbeat_last_pushed_ms`) when
-`CUBE_PROXY_NODE_IP` is set.
+a single diagnostic message.
 
 ## Reporting
 
@@ -632,7 +649,8 @@ Capability markers:
 
 - `@pytest.mark.requires_capability("<name>")`: skip or deselect unsupported backends.
 - `@pytest.mark.sandbox_create_options(...)`: pass SDK create-time options such as `network`, `env_vars`, or `lifecycle`.
-- `@pytest.mark.requires_cubeproxy`: platform lifecycle cases that depend on cube-proxy and lifecycle-manager coordination. Skipped unless `SDK_E2E_PLATFORM_LIFECYCLE=true`.
+- `@pytest.mark.requires_cubeproxy`: the case needs CubeProxy routing.
+- `@pytest.mark.platform_lifecycle`: opt-in idle timeout and traffic wake cases; skipped unless `SDK_E2E_PLATFORM_LIFECYCLE=true`.
 - `@pytest.mark.volume`: Volume cases. Run with `--run-e2e`; skipped when `SDK_E2E_VOLUME_PLUGIN=false`.
 - `@pytest.mark.volume_api_only`: Volume API validation that keeps the `volume` capability gate but does not require the configured driver probe.
 - `@pytest.mark.restart_policy`: node-local restart policy cases. Run with `--run-e2e`; e2b skips via the `restart_policy` capability.

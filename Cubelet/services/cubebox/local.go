@@ -235,6 +235,9 @@ func init() {
 				return nil, fmt.Errorf("cubebox manager not support recover")
 			}
 
+			if err := storage.RecoverCubestorMemory(); err != nil {
+				return nil, fmt.Errorf("recover cubestor memory: %w", err)
+			}
 			virtiofs.Init(config.StatePath)
 			runc.Init(config.RootPath)
 			taskio.Init(taskio.FIFODir(config.StatePath))
@@ -267,7 +270,8 @@ type local struct {
 	cubeboxManger  cubes.CubeboxAPI
 	envdHTTPClient *http.Client
 	envdInitPort   int
-	destroyFn      func(context.Context, *workflow.DestroyContext) error
+	// Optional per-instance retry policy for deterministic, bounded tests.
+	envdInitRetryPolicy *envdRetryPolicy
 
 	// newContainerFn is the container-creation step the create flow starts
 	// with. It is a field so a test can drive the record bookkeeping that has

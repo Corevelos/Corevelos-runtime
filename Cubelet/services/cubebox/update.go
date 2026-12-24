@@ -6,8 +6,10 @@ package cubebox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
+	"strconv"
 	"time"
 
 	containerd "github.com/containerd/containerd/v2/client"
@@ -22,12 +24,11 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequest) (*cubebox.UpdateCubeSandboxResponse, error) {
@@ -35,19 +36,11 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		RequestID: req.RequestID,
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
-	ctx = telemetry.ExtractGRPC(ctx)
 	action := req.GetAnnotations()[constants.MasterAnnotationsUpdateAction]
-	var pauseRoot trace.Span
+	ctx, span := startUpdateTrace(ctx, req, action)
 	if action == constants.UpdateActionPause {
-		ctx, pauseRoot = telemetry.Start(ctx, telemetry.SpanPause,
-			trace.WithSpanKind(trace.SpanKindServer),
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrRequestID, req.GetRequestID()),
-				attribute.String(telemetry.AttrSandboxID, req.GetSandboxID()),
-				attribute.String(telemetry.AttrAction, action),
-			))
 		// Registered before the logging defer so it ends last, once rsp is final.
-		defer func() { telemetry.EndWithCode(pauseRoot, int(rsp.GetRet().GetRetCode())) }()
+		defer func() { span.EndCode(int(rsp.GetRet().GetRetCode())) }()
 	}
 	rt := &CubeLog.RequestTrace{
 		Action:       "Update",
@@ -90,14 +83,14 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 	}
 	rt.CalleeAction = action
 
-	var pauseLockSpan trace.Span
-	if pauseRoot != nil {
-		_, pauseLockSpan = telemetry.StartIfTraced(ctx, telemetry.SpanPauseLock,
-			trace.WithAttributes(attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
+	var endPauseLock func(error)
+	if action == constants.UpdateActionPause {
+		_, endPauseLock = telemetry.StageIfTraced(ctx, telemetry.SpanPauseLock,
+			telemetry.Str(telemetry.AttrSandboxID, req.SandboxID))
 	}
 	unlock := s.sandboxLifecycleLocks.Lock(req.SandboxID)
-	if pauseLockSpan != nil {
-		pauseLockSpan.End()
+	if endPauseLock != nil {
+		endPauseLock(nil)
 	}
 	defer unlock()
 	defer recov.HandleCrash(func(panicError interface{}) {
@@ -113,12 +106,43 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 			return rsp, nil
 		}
+		if errors.Is(err, utils.ErrorKeyNotFound) || errors.Is(err, utils.ErrorBucketNotFound) {
+			switch action {
+			case constants.UpdateActionAttachVolumeStatus:
+				return s.attachVolumeStatus(ctx, req, nil, rsp)
+			case constants.UpdateActionAttachVolume:
+				markHotplugAdmission(rsp, storage.HotplugPrepare{NotStarted: true})
+			}
+		}
 		rsp.Ret.RetMsg = err.Error()
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
 		return rsp, nil
 	}
 	rt.CalleeAction = action
 	switch action {
+	case "idle_sync":
+		if s.idle == nil || req.Annotations[idleNodeKey] != s.idle.node {
+			reason := "idle_control_disabled"
+			if s.idle != nil {
+				reason = "node_mismatch"
+			}
+			log.G(ctx).Infof("idle_sync rejected sandbox=%s: %s", req.SandboxID, reason)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = reason
+			return rsp, nil
+		}
+		secs, parseErr := strconv.ParseInt(req.Annotations[idleTimeoutSecondsKey], 10, 64)
+		if parseErr != nil {
+			rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
+			rsp.Ret.RetMsg = "invalid timeout_seconds"
+			return rsp, nil
+		}
+		if err := s.idle.ArmFromSync(sb, req.Annotations[idlePolicyKey], secs); err != nil {
+			log.G(ctx).Infof("idle_sync rejected sandbox=%s: %v", req.SandboxID, err)
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = err.Error()
+		}
+		return rsp, nil
 	case constants.UpdateActionAddDevice, constants.UpdateActionRemoveDevice:
 		rsp.Ret.RetMsg = "cloud disk hotplug is not supported in the open source build"
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
@@ -138,6 +162,8 @@ func (s *service) Update(ctx context.Context, req *cubebox.UpdateCubeSandboxRequ
 		return s.updateNetworkPolicy(ctx, req, sb, rsp)
 	case constants.UpdateActionAttachVolume:
 		return s.attachVolume(ctx, req, sb, rsp)
+	case constants.UpdateActionAttachVolumeStatus:
+		return s.attachVolumeStatus(ctx, req, sb, rsp)
 	case constants.UpdateActionResume:
 		// Resume is Master Create(same sandboxID from pause snap), not Update(resume).
 		rsp.Ret.RetMsg = "pause resume is owned by CubeMaster Create; Update(resume) is not supported"

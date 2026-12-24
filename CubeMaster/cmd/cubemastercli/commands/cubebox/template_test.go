@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/urfave/cli"
 )
 
@@ -92,12 +93,17 @@ func newCommitContext(t *testing.T, args []string) *cli.Context {
 
 func newDeleteContext(t *testing.T, args []string) *cli.Context {
 	t.Helper()
+	return newDeleteCommandContext(t, TemplateDeleteCommand, args)
+}
+
+func newDeleteCommandContext(t *testing.T, cmd cli.Command, args []string) *cli.Context {
+	t.Helper()
 
 	set := flag.NewFlagSet("delete", flag.ContinueOnError)
 	set.String("address", "", "cubemaster address")
 	set.String("port", "", "cubemaster port")
 	set.Duration("timeout", 0, "request timeout")
-	for _, cliFlag := range TemplateDeleteCommand.Flags {
+	for _, cliFlag := range cmd.Flags {
 		cliFlag.Apply(set)
 	}
 	if err := set.Parse(args); err != nil {
@@ -105,7 +111,7 @@ func newDeleteContext(t *testing.T, args []string) *cli.Context {
 	}
 
 	ctx := cli.NewContext(nil, set, nil)
-	ctx.Command = TemplateDeleteCommand
+	ctx.Command = cmd
 	return ctx
 }
 
@@ -633,6 +639,102 @@ func TestParseContainerOverridesDNS(t *testing.T) {
 	}
 }
 
+func TestParseContainerOverridesHost(t *testing.T) {
+	ctx := newCreateFromImageContext(t, []string{
+		"--host", "registry.internal,git.internal:10.0.0.8",
+		"--host", "registry.internal:10.0.0.8",
+		"--host", "v6.internal:[2001:db8::1]",
+	})
+	overrides, err := parseContainerOverrides(ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if overrides == nil || len(overrides.HostAliases) != 2 {
+		t.Fatalf("HostAliases=%+v", overrides)
+	}
+	if overrides.HostAliases[0].Ip != "10.0.0.8" {
+		t.Fatalf("ip=%q", overrides.HostAliases[0].Ip)
+	}
+	if !reflect.DeepEqual(overrides.HostAliases[0].Hostnames, []string{"registry.internal", "git.internal"}) {
+		t.Fatalf("hostnames=%v", overrides.HostAliases[0].Hostnames)
+	}
+	if overrides.HostAliases[1].Ip != "2001:db8::1" || overrides.HostAliases[1].Hostnames[0] != "v6.internal" {
+		t.Fatalf("ipv6 alias=%+v", overrides.HostAliases[1])
+	}
+}
+
+func TestParseContainerOverridesRejectsMalformedHostFlag(t *testing.T) {
+	// Only flag syntax is parsed here; the address and hostname rules belong
+	// to CubeMaster, which owns the single validation point.
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "missing address", value: "registry.internal"},
+		{name: "empty address", value: "registry.internal:"},
+		{name: "empty name", value: ":10.0.0.8"},
+		{name: "blank name in list", value: "registry.internal, :10.0.0.8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newCreateFromImageContext(t, []string{"--host", tc.value})
+			overrides, err := parseContainerOverrides(ctx)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if overrides != nil {
+				t.Fatalf("expected overrides to be nil on malformed host, got %+v", overrides)
+			}
+		})
+	}
+}
+
+// CubeMaster owns the host alias rule, so the CLI forwards an address or name
+// it does not validate itself instead of duplicating the check.
+func TestParseContainerOverridesForwardsUnvalidatedHost(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		ip    string
+		names []string
+	}{
+		{
+			name:  "invalid address",
+			value: "registry.internal:not-an-ip",
+			ip:    "not-an-ip",
+			names: []string{"registry.internal"},
+		},
+		{
+			name:  "embedded newline",
+			value: "registry.internal\n10.0.0.9:10.0.0.8",
+			ip:    "10.0.0.8",
+			names: []string{"registry.internal\n10.0.0.9"},
+		},
+		{
+			name:  "comment marker",
+			value: "registry.internal #comment:10.0.0.8",
+			ip:    "10.0.0.8",
+			names: []string{"registry.internal #comment"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newCreateFromImageContext(t, []string{"--host", tc.value})
+			overrides, err := parseContainerOverrides(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if overrides == nil || len(overrides.HostAliases) != 1 {
+				t.Fatalf("HostAliases=%+v", overrides)
+			}
+			if overrides.HostAliases[0].Ip != tc.ip {
+				t.Fatalf("ip=%q, want %q", overrides.HostAliases[0].Ip, tc.ip)
+			}
+			if !reflect.DeepEqual(overrides.HostAliases[0].Hostnames, tc.names) {
+				t.Fatalf("hostnames=%v, want %v", overrides.HostAliases[0].Hostnames, tc.names)
+			}
+		})
+	}
+}
+
 func TestParseContainerOverridesRejectsInvalidDNS(t *testing.T) {
 	ctx := newCreateFromImageContext(t, []string{"--dns", "not-an-ip"})
 	overrides, err := parseContainerOverrides(ctx)
@@ -737,6 +839,24 @@ func TestParseContainerOverridesProbeTimeoutRejectsInvalid(t *testing.T) {
 				t.Fatalf("expected overrides to be nil on invalid probe timeout, got %+v", overrides)
 			}
 		})
+	}
+}
+
+func TestCreateFromImageRuntimeCAFlags(t *testing.T) {
+	req := &types.CreateTemplateFromImageReq{}
+	applyCreateFromImageRuntimeCAFlags(newCreateFromImageContext(t, nil), req)
+	if req.WithCubeCA == nil || !*req.WithCubeCA || req.WithCubeCAEnv == nil || !*req.WithCubeCAEnv {
+		t.Fatalf("defaults: ca=%v env=%v", req.WithCubeCA, req.WithCubeCAEnv)
+	}
+	req = &types.CreateTemplateFromImageReq{}
+	applyCreateFromImageRuntimeCAFlags(newCreateFromImageContext(t, []string{"--with-cube-ca-env=false"}), req)
+	if req.WithCubeCA == nil || !*req.WithCubeCA || req.WithCubeCAEnv == nil || *req.WithCubeCAEnv {
+		t.Fatalf("opt-out: ca=%v env=%v", req.WithCubeCA, req.WithCubeCAEnv)
+	}
+	req = &types.CreateTemplateFromImageReq{}
+	applyCreateFromImageRuntimeCAFlags(newCreateFromImageContext(t, []string{"--with-cube-ca=false", "--with-cube-ca-env=false"}), req)
+	if req.WithCubeCA == nil || *req.WithCubeCA || req.WithCubeCAEnv == nil || *req.WithCubeCAEnv {
+		t.Fatalf("both off: ca=%v env=%v", req.WithCubeCA, req.WithCubeCAEnv)
 	}
 }
 
@@ -906,6 +1026,28 @@ func TestFormatTemplateImageJobWatchLineIncludesError(t *testing.T) {
 
 	got := formatTemplateImageJobWatchLine(job)
 	for _, want := range []string{"[3/7] BUILDING_EXT4", "progress=55%", "error=build ext4 failed"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("watch line=%q, want substring %q", got, want)
+		}
+	}
+	if strings.Contains(got, "step=") {
+		t.Fatalf("watch line=%q, unexpected step= when BuildStep is empty", got)
+	}
+}
+
+func TestFormatTemplateImageJobWatchLineIncludesBuildStep(t *testing.T) {
+	job := &types.TemplateImageJobInfo{
+		Status:         "RUNNING",
+		Phase:          "BUILDING_EXT4",
+		Progress:       40,
+		BuildStep:      "apply",
+		BuildStepUnit:  "layers",
+		BuildStepDone:  12,
+		BuildStepTotal: 40,
+	}
+
+	got := formatTemplateImageJobWatchLine(job)
+	for _, want := range []string{"[3/7] BUILDING_EXT4", "progress=40%", "step=apply 12/40 layers (30%)"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("watch line=%q, want substring %q", got, want)
 		}
@@ -1335,30 +1477,90 @@ func TestTemplateDeleteCommandForce(t *testing.T) {
 	}
 }
 
-func TestWarnDeprecatedTemplateBackend(t *testing.T) {
-	tests := []struct {
-		name     string
-		backend  string
-		wantWarn bool
-	}{
-		{name: "s3 warns", backend: "s3", wantWarn: true},
-		{name: "S3 with whitespace warns", backend: " S3 ", wantWarn: true},
-		{name: "jfs does not warn", backend: "jfs", wantWarn: false},
-		{name: "xfs does not warn", backend: "xfs", wantWarn: false},
-		{name: "empty does not warn", backend: "", wantWarn: false},
+func TestNewBuildLogLines(t *testing.T) {
+	event := func(node, stream, message string) templatecenter.BuildEvent {
+		return templatecenter.BuildEvent{NodeID: node, Component: "container", Stream: stream, Message: message}
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			warnDeprecatedTemplateBackend(&buf, tt.backend)
-			got := buf.String()
-			if tt.wantWarn && !strings.Contains(got, "deprecated as of v0.9.0") {
-				t.Fatalf("expected deprecation warning for %q, got %q", tt.backend, got)
-			}
-			if !tt.wantWarn && got != "" {
-				t.Fatalf("expected no warning for %q, got %q", tt.backend, got)
+	a, b := event("one", "stdout", "a"), event("one", "stdout", "b")
+	errLine, other := event("one", "stderr", "b"), event("two", "stdout", "b")
+	for _, tc := range []struct {
+		name          string
+		before, after []templatecenter.BuildEvent
+		want          []string
+	}{
+		{"initial", nil, []templatecenter.BuildEvent{a, b}, []string{a.Line(), b.Line()}},
+		{"same", []templatecenter.BuildEvent{a, b}, []templatecenter.BuildEvent{a, b}, nil},
+		{"append", []templatecenter.BuildEvent{a, other}, []templatecenter.BuildEvent{a, b, other}, []string{b.Line()}},
+		{"rotate and repeat", []templatecenter.BuildEvent{a, b}, []templatecenter.BuildEvent{b, b}, []string{b.Line()}},
+		{"independent sources", []templatecenter.BuildEvent{b}, []templatecenter.BuildEvent{b, errLine, other}, []string{errLine.Line(), other.Line()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := newBuildLogLines(tc.before, tc.after); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTemplateDiagnosticsOutput(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	var rsp templateBuildStatusResponse
+	if err := json.Unmarshal([]byte(`{"status":"error","diagnostics":{
+		"failingStep":"AppSnapshot","cause":"bad interpreter","errors":["bad interpreter"],
+		"stderr":["missing file","bad interpreter"],"hint":"check CRLF"}}`), &rsp); err != nil {
+		t.Fatal(err)
+	}
+	job := &types.TemplateImageJobInfo{Status: "FAILED", Diagnostics: rsp.Diagnostics}
+	for name, printStatus := range map[string]func(){
+		"status":       func() { printTemplateImageJob(job) },
+		"watch":        func() { printTemplateImageJobCompletionSummary(job) },
+		"build-status": func() { printTemplateBuildStatus(&rsp) },
+	} {
+		buf.Reset()
+		printStatus()
+		for _, want := range []string{"failed_step=AppSnapshot", "bad interpreter", "missing file", "hint: check CRLF"} {
+			if strings.Count(buf.String(), want) != 1 {
+				t.Errorf("%s: want %q once in %q", name, want, buf.String())
+			}
+		}
+	}
+	buf.Reset()
+	printTemplateImageJobCompletionSummary(nil)
+	printTemplateImageJobCompletionSummary(&types.TemplateImageJobInfo{Status: "READY"})
+	printTemplateBuildStatus(&templateBuildStatusResponse{Status: "ready"})
+	if strings.Contains(buf.String(), "build diagnostics:") {
+		t.Errorf("unexpected diagnostics for empty or successful build: %s", buf.String())
+	}
+}
+
+func TestFormatTemplateImageJobCompletionSummaryPartial(t *testing.T) {
+	job := &types.TemplateImageJobInfo{Status: "READY", TemplateStatus: templatecenter.StatusPartiallyReady}
+	if got := formatTemplateImageJobCompletionSummary(job); !strings.Contains(got, "partially ready") {
+		t.Errorf("partial build reported as %q", got)
+	}
+}
+
+// #76: the CLI rejects a missing or unsupported target backend before any
+// request is sent, and accepts only cubestor.
+func TestRequireCubestorTargetValidation(t *testing.T) {
+	for _, ok := range []string{"cubestor", "  CubeStor  "} {
+		if err := requireCubestorTarget(ok); err != nil {
+			t.Fatalf("requireCubestorTarget(%q) = %v, want nil", ok, err)
+		}
+	}
+
+	if err := requireCubestorTarget(""); err == nil || !strings.Contains(err.Error(), "backend is required") {
+		t.Fatalf("requireCubestorTarget(\"\") = %v, want 'backend is required'", err)
+	}
+
+	for _, backend := range []string{"xfs", "jfs", "s3", "cow"} {
+		err := requireCubestorTarget(backend)
+		if err == nil || !strings.Contains(err.Error(), "must be cubestor") {
+			t.Fatalf("requireCubestorTarget(%q) = %v, want 'must be cubestor'", backend, err)
+		}
 	}
 }

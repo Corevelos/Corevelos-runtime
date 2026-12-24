@@ -36,6 +36,7 @@ paths. No public internet is needed.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import shlex
@@ -407,8 +408,7 @@ def test_cubeproxy_host_routing_between_sandboxes(
     if not s2s_expose_template_id:
         pytest.skip("CubeProxy cases require a CubeSandbox template build")
     proxy_ip = _proxy_node_ip(sdk_e2e_config)
-    # The proxy node IP may fall inside the built-in always-denied private
-    # ranges, so make this test independent of the deployment's address space.
+    # A sandbox grant cannot override an enabled global deny for the proxy.
     sandbox_a = _create_sandbox(
         sdk_backend,
         sdk_e2e_config,
@@ -521,8 +521,7 @@ def test_host_port_mapping_between_sandboxes(
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
         node_ip = endpoint.split(":")[0]
 
-        # The node IP may fall inside the built-in always-denied private
-        # ranges; an explicit allow_out keeps the case environment-independent.
+        # The global policy must leave this target to the sandbox policy.
         sandbox_a = _create_sandbox(
             sdk_backend,
             sdk_e2e_config,
@@ -896,21 +895,16 @@ def test_paused_sandbox_route_never_reaches_sandbox_reusing_its_address(
             f"request for paused A reached B, which now owns A's former address "
             f"(sandboxIP={ip_a} hostPort={hostport_a}); code={code!r}"
         )
-        # CubeProxy's pause gate answers first when CLM tracks A (503: CLM
-        # refuses to resume a sandbox without auto_resume); without a state
-        # entry the request reaches routing, which has no dial address and
-        # answers the E2B-style 502 "The sandbox was not found".
-        assert code in ("502", "503"), (
-            f"request for paused A should be rejected while its addresses belong "
-            f"to B; rc={rc} code={code!r} body={body[:120]!r}"
+        # Without auto-resume, the cold route must reject A instead of
+        # dialing the address that now belongs to B.
+        assert (rc, code) == (0, "502"), (
+            f"paused A should return sandbox-not-found rather than an upstream error; "
+            f"rc={rc} code={code!r} body={body[:120]!r}"
         )
-        if code == "502":
-            assert "was not found" in body, (
-                f"a stripped route must answer 'The sandbox was not found', not "
-                f"nginx's own 502 from dialing a dead address; body={body[:120]!r}"
-            )
-        # The route itself no longer names any address, so the 502 fallback
-        # holds even if the pause gate lets the request through.
+        error = json.loads(body)
+        assert error["sandboxId"] == sandbox_a.sandbox_id
+        assert error["message"] == "The sandbox was not found"
+        assert error["code"] == 502
         resp = _exposed_port_raw(sdk_e2e_config, sandbox_a.sandbox_id, SERVICE_PORT)
         assert resp.status_code == 404, (
             f"paused A must not publish an address now owned by B; "

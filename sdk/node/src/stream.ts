@@ -85,12 +85,16 @@ export function parseLine(
     return;
   }
 
-  let data: Record<string, any>;
+  let parsed: unknown;
   try {
-    data = JSON.parse(line);
+    parsed = JSON.parse(line);
   } catch {
     return;
   }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return;
+  }
+  const data = parsed as Record<string, any>;
 
   const eventType = data.type;
 
@@ -177,6 +181,8 @@ export async function parseNdjsonStream(
       }
     }
   } finally {
+    // Cancel whatever was not consumed so the HTTP connection is released.
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 

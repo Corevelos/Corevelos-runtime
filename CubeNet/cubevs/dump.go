@@ -42,6 +42,7 @@ type MVMMetadataDump struct {
 	ID             string `json:"id"`
 	DNSPolicyFlags uint8  `json:"dns_policy_flags"`
 	DNSLearning    bool   `json:"dns_learning_enabled"`
+	LastActiveNS   uint64 `json:"last_active_ns"`
 }
 
 type RemotePortMappingDump struct {
@@ -201,6 +202,8 @@ var businessMapDumpOrder = []string{
 	MapNameEgressSessions,
 	MapNameIngressSessions,
 	mapNameSNATIPList,
+	MapNameGlobalDenyOut,
+	MapNameDNSLearnIPChk,
 	MapNameAllowOutV3,
 	MapNameDenyOut,
 	MapNameDNSAllowV2,
@@ -217,6 +220,8 @@ var businessMapDumpers = map[string]businessMapDumper{
 	MapNameEgressSessions:       dumpEgressSessions,
 	MapNameIngressSessions:      dumpIngressSessions,
 	mapNameSNATIPList:           dumpSNATIPList,
+	MapNameGlobalDenyOut:        dumpGlobalDenyOut,
+	MapNameDNSLearnIPChk:        dumpDNSLearnIPChkMap,
 	MapNameAllowOutV3:           dumpAllowOutV3,
 	MapNameDenyOut:              dumpDenyOut,
 	MapNameDNSAllowV2:           dumpDNSAllow,
@@ -328,6 +333,7 @@ func dumpIfindexToMVMMetadata(opts DumpOptions, _ uint64) (any, error) {
 			ID:             bytesToString(meta.UUID[:]),
 			DNSPolicyFlags: meta.DNSPolicyFlags,
 			DNSLearning:    dnsPolicyLearningEnabled(meta.DNSPolicyFlags),
+			LastActiveNS:   meta.LastActiveNS,
 		})
 	}
 	return entries, wrapIterErr(iter.Err(), MapNameIfindexToMVMMetadata)
@@ -569,6 +575,20 @@ func dumpLPMCIDRV3(key lpmKeyV3) string {
 		return fmt.Sprintf("%s/%d:%d", uint32ToIP(key.IP).String(), key.Prefixlen, ntohsPort(key.Port))
 	}
 	return fmt.Sprintf("%s/%d", uint32ToIP(key.IP).String(), key.Prefixlen)
+}
+
+func dumpDNSLearnIPChkMap(_ DumpOptions, _ uint64) (any, error) {
+	return dumpDNSLearnIPChk()
+}
+
+func dumpGlobalDenyOut(_ DumpOptions, _ uint64) (any, error) {
+	m, err := loadPinnedMap(MapNameGlobalDenyOut)
+	if err != nil {
+		return nil, err
+	}
+	defer m.Close()
+
+	return dumpGlobalDenyMapEntries(m)
 }
 
 func dumpDenyOut(opts DumpOptions, _ uint64) (any, error) {

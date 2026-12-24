@@ -21,7 +21,6 @@ PATTERN="^${CUBELET_BIN} --config"
 ensure_executable "${CUBELET_BIN}"
 ensure_file "${CUBELET_CONFIG}"
 ensure_file "${CUBELET_DYNAMICCONF}"
-write_cubelet_s3lvol_enable "${CUBELET_CONFIG}" "${ONE_CLICK_ENABLE_S3LVOL:-0}"
 write_cubelet_jfs_config \
   "${CUBELET_CONFIG}" \
   "${CUBE_JFS_MOUNT_PATH:-/data/cubelet/storage/jfs}" \
@@ -41,7 +40,8 @@ write_cubelet_cubestor_config \
   "${CUBE_CUBESTOR_CONFIG_PATH:-${TOOLBOX_ROOT}/Cubelet/config/cubestor.conf}" \
   "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-}" \
   "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-}" \
-  "${CUBE_CUBESTOR_VERIFY_CRC:-false}"
+  "${CUBE_CUBESTOR_VERIFY_CRC:-false}" \
+  "${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL:-}"
 mkdir -p \
   "${TOOLBOX_ROOT}/cube-vs/network" \
   "${TOOLBOX_ROOT}/cube-snapshot" \

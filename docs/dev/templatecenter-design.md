@@ -13,8 +13,9 @@ control plane. TC takes over the data-plane half of that work.
 
 The split exists for three reasons:
 
-- **Privilege isolation.** Building needs root (`umoci unpack` preserving
-  uid/gid, `mkfs.ext4`, loop devices). Keeping that out of the process that
+- **Privilege isolation.** The loop-mount and rootfs-directory builds need root
+  (`umoci unpack` preserving uid/gid, loop devices); only the layer-stream
+  build (§5.4) runs unprivileged. Keeping that out of the process that
   answers public API calls shrinks the blast radius.
 - **Resource isolation.** A build spikes CPU/IO; the control plane's latency
   SLO should not depend on how many builds are running.
@@ -62,9 +63,10 @@ clears it.
 ### 3.2 Build job states
 
 `t_cube_template_image_job.status`: PENDING → RUNNING → BUILT | FAILED.
-Phase (`phase`) tracks the pipeline step (PULLING / BUILDING / UPLOADING /
-DISTRIBUTING). BUILT is terminal for the build itself; the resume pipeline
-(§3.5) then registers the artifact and distributes it.
+Phase (`phase`) tracks the pipeline step (`PULLING` / `UNPACKING` /
+`BUILDING_EXT4` / `DISTRIBUTING` / `CREATING_TEMPLATE` / `READY`). BUILT is
+terminal for the build itself; the resume pipeline (§3.5) then registers the
+artifact and distributes it.
 
 ### 3.3 Error mapping
 
@@ -156,6 +158,20 @@ not updated in lockstep would otherwise silently write artifacts to the wrong
 directory, surfacing much later as download 404s. New deployments should use
 only the `CUBE_TEMPLATE_CENTER_*` names.
 
+### 5.4 Layer-stream ext4 build
+
+For native-export builds, TC defaults to building the ext4 image in userspace by
+streaming the flattened OCI layers directly into `mke2fs -t ext4 -d -`
+(requiring `e2fsprogs >= 1.47.1` built with `libarchive`; no rootfs directory,
+loop device, or privileges). The TC runtime image (`ubuntu:26.04`) ships this
+toolchain; set `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` to
+disable the fast path. When `mke2fs` lacks tar support, image size cannot be
+estimated from the manifest, or an image uses features `mke2fs -d -` cannot
+reproduce losslessly (see `layerstream.go` for exact rules), TC falls back
+automatically to the rootfs-directory build (or loop-mount first when
+`CUBEMASTER_LOOP_MOUNT_EXT4_ENABLED=true`). Those fallbacks need root, so in
+an unprivileged (`CapEff=0`) pod such a build fails.
+
 ## 6. Security
 
 ### 6.1 Callback authentication
@@ -166,9 +182,9 @@ endpoint therefore requires a shared secret: TC sends
 `X-Cube-Template-Callback-Token`, CubeMaster compares it against
 `CUBE_TEMPLATE_CALLBACK_TOKEN` in constant time and rejects mismatches with
 401. Both ends fail closed when the variable is unset (503) — Helm
-(auto-generated `cube-template-callback-token` Secret key), one-click
-(generated into `.one-click.env`), and terraform (`random_password`) all wire
-it by default, so unset means misconfiguration; the only exception is the
+(auto-generated `cube-template-callback-token` Secret key) and one-click
+(generated into `.one-click.env`) wire it by default, so unset means
+misconfiguration; the only exception is the
 explicit single-binary-dev opt-in `CUBE_TEMPLATE_CALLBACK_INSECURE_NO_TOKEN=true`.
 Both the Master callback route and TC's internal routes are registered
 outside `GinRequestMiddleware`, so `checkAuth` can never answer them with an
@@ -186,8 +202,11 @@ loopback by default).
 
 ### 7.1 Progress snapshots
 
-Live pull progress goes to Redis; the durable terminal snapshot is flushed
-through the status callback.
+Live pull progress and `BUILDING_EXT4` build-step progress share the Redis live
+snapshot (overlayed onto job queries while `RUNNING`, TTL-refreshed during long
+builds, and cleared before `BUILT` so post-build phases do not show stale step
+data). Durable phase and terminal snapshots are persisted through the status
+callback.
 
 ### 7.2 Stale build detection
 
@@ -386,8 +405,7 @@ TC writes the ext4 and CubeMaster serves it to cubelet over
 directory. one-click: same host filesystem. Helm: the same PVC (ReadWriteOnce
 is per-node, so the chart pins TC to master's node via required podAffinity;
 `colocateWithMaster=false` requires a genuinely shared ReadWriteMany volume).
-terraform: shared CFS when enabled, otherwise pod-local emptyDir with
-single-replica co-location. Because the directory is shared, a path recorded
+Because the directory is shared, a path recorded
 at build time remains valid for the reconciler even if TC has restarted since.
 
 When the object store is the durable copy, the ext4 TC writes is not one: it is

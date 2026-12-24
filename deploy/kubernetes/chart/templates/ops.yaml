@@ -46,10 +46,14 @@ spec:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_OPS_BIND
               value: {{ .Values.cubeOps.bind | quote }}
+            - name: CUBE_OPS_LOG_CONSOLE
+              value: {{ include "cube.consoleLogsEnabled" . | quote }}
             # ops-agent push channel: node-local agents listen on the compute
             # nodes at .Values.opsAgent.port.
             - name: CUBE_OPS_OPSAGENT_PORT
               value: {{ .Values.opsAgent.port | quote }}
+            - name: CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO
+              value: {{ include "cube.opsDefaultPausedReleaseRatio" . | quote }}
             - name: CUBE_OPS_WAREHOUSE_WORK_DIR
               value: {{ $workDir | quote }}
             - name: TMPDIR

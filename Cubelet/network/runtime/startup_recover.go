@@ -72,7 +72,7 @@ func (s *NetworkController) recover() error {
 	return nil
 }
 
-// runStaleNetPolicyMapGC deletes allow_out_v2 / deny_out / dns_allow outer keys
+// runStaleNetPolicyMapGC deletes allow_out_v3 / deny_out / dns_allow_v2 outer keys
 // for ifindexes that are not in the live TAP set / pool. Normal TAP teardown
 // removes these keys, so the healthy startup path only scans the three outer
 // maps and deletes nothing. Cleanup can be slow when failed/bypassed teardown
@@ -756,6 +756,12 @@ func (s *NetworkController) restoreRecoveredCubeVSMetadata(state *managedState) 
 		CubeLog.WithContext(context.Background()).Warnf(
 			"network runtime recover ensure sandbox traffic metrics failed; continuing with best-effort counters: sandbox_id=%s tap=%s ifindex=%d sandbox_ip=%s err=%v",
 			state.SandboxID, state.TapName, state.TapIfIndex, state.SandboxIP, err,
+		)
+	}
+	if err := s.cubevsAdapter.EnsureTAPActivity(uint32(state.TapIfIndex)); err != nil {
+		CubeLog.WithContext(context.Background()).Warnf(
+			"network runtime recover ensure tap activity failed; continuing: sandbox_id=%s tap=%s ifindex=%d err=%v",
+			state.SandboxID, state.TapName, state.TapIfIndex, err,
 		)
 	}
 	return nil

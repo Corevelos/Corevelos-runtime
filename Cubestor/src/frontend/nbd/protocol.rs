@@ -66,6 +66,7 @@ const fn rep_err(val: u32) -> u32 {
     0x8000_0000 | val
 }
 pub const NBD_REP_ERR_UNSUP: u32 = rep_err(1);
+pub const NBD_REP_ERR_POLICY: u32 = rep_err(2);
 pub const NBD_REP_ERR_INVALID: u32 = rep_err(3);
 pub const NBD_REP_ERR_PLATFORM: u32 = rep_err(4);
 pub const NBD_REP_ERR_UNKNOWN: u32 = rep_err(6);
@@ -121,6 +122,7 @@ pub struct NegotiatedExport {
     pub eflags: u16,
     pub structured_replies: bool,
     pub meta_context_base_allocation: bool,
+    pub max_io_size: Option<u32>,
 }
 
 pub fn set_socket_timeout(fd: RawFd, secs: i64) {
@@ -288,10 +290,22 @@ fn io_flags_from_nbd(flags: u16) -> IoFlags {
     out
 }
 
-fn open_export(backend: &dyn Backend, name: &str, readonly: bool) -> io::Result<Arc<dyn Session>> {
-    backend
-        .open(name, readonly)
-        .map_err(|e| io::Error::other(e.message))
+fn open_export(
+    backend: &dyn Backend,
+    name: &str,
+    readonly: bool,
+) -> crate::core::Result<Arc<dyn Session>> {
+    backend.open(name, readonly)
+}
+
+fn nbd_open_reply_error(errno: i32) -> u32 {
+    match errno {
+        libc::ENOENT => NBD_REP_ERR_UNKNOWN,
+        libc::EACCES | libc::EPERM | libc::EROFS => NBD_REP_ERR_POLICY,
+        libc::EINVAL => NBD_REP_ERR_INVALID,
+        libc::ENOTSUP => NBD_REP_ERR_UNSUP,
+        _ => NBD_REP_ERR_PLATFORM,
+    }
 }
 
 fn validate_export_name_bytes(data: &[u8]) -> Result<&str, &'static str> {
@@ -321,6 +335,15 @@ pub fn negotiate_newstyle<S: Read + Write>(
     stream: &mut S,
     backend: &dyn Backend,
     server_readonly: bool,
+) -> io::Result<Option<NegotiatedExport>> {
+    negotiate_newstyle_with_max_io(stream, backend, server_readonly, None)
+}
+
+pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
+    stream: &mut S,
+    backend: &dyn Backend,
+    server_readonly: bool,
+    max_io_size: Option<u32>,
 ) -> io::Result<Option<NegotiatedExport>> {
     let gflags = NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES;
     let mut init = [0u8; 18];
@@ -395,7 +418,8 @@ pub fn negotiate_newstyle<S: Read + Write>(
                 if meta_export_name.as_deref() != Some(name) {
                     meta_context_base_allocation = false;
                 }
-                let session = open_export(backend, name, server_readonly)?;
+                let session = open_export(backend, name, server_readonly)
+                    .map_err(|e| io::Error::other(e.message))?;
                 let info = session.info();
                 let size = info.virtual_size;
                 let eflags = build_eflags(&info, structured_replies);
@@ -414,6 +438,7 @@ pub fn negotiate_newstyle<S: Read + Write>(
                     eflags,
                     structured_replies,
                     meta_context_base_allocation,
+                    max_io_size,
                 }));
             }
 
@@ -490,7 +515,7 @@ pub fn negotiate_newstyle<S: Read + Write>(
                 let session = match open_export(backend, name, server_readonly) {
                     Ok(s) => s,
                     Err(e) => {
-                        send_option_err(stream, option, NBD_REP_ERR_UNKNOWN, &e.to_string())?;
+                        send_option_err(stream, option, nbd_open_reply_error(e.errno), &e.message)?;
                         continue;
                     }
                 };
@@ -517,11 +542,13 @@ pub fn negotiate_newstyle<S: Read + Write>(
                             send_option_reply(stream, option, NBD_REP_INFO, &body)?;
                         }
                         NBD_INFO_BLOCK_SIZE => {
+                            let max_block = max_io_size.unwrap_or(u32::MAX);
+                            let pref_block = preferred.min(max_block).max(512);
                             let mut body = [0u8; 14];
                             body[0..2].copy_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
                             body[2..6].copy_from_slice(&512u32.to_be_bytes());
-                            body[6..10].copy_from_slice(&preferred.to_be_bytes());
-                            body[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
+                            body[6..10].copy_from_slice(&pref_block.to_be_bytes());
+                            body[10..14].copy_from_slice(&max_block.to_be_bytes());
                             send_option_reply(stream, option, NBD_REP_INFO, &body)?;
                         }
                         // NBD_INFO_EXPORT is already sent above; NBD_INFO_DESCRIPTION and
@@ -540,6 +567,7 @@ pub fn negotiate_newstyle<S: Read + Write>(
                         eflags,
                         structured_replies,
                         meta_context_base_allocation,
+                        max_io_size,
                     }));
                 }
             }
@@ -693,6 +721,7 @@ pub struct TransmissionState {
     pub eflags: u16,
     pub structured_replies: bool,
     pub meta_context_base_allocation: bool,
+    pub max_io_size: Option<u32>,
     pub read_lock: Mutex<()>,
     pub write_lock: Mutex<()>,
     pub dead: AtomicBool,
@@ -708,6 +737,7 @@ impl TransmissionState {
             eflags: neg.eflags,
             structured_replies: neg.structured_replies,
             meta_context_base_allocation: neg.meta_context_base_allocation,
+            max_io_size: neg.max_io_size,
             read_lock: Mutex::new(()),
             write_lock: Mutex::new(()),
             dead: AtomicBool::new(false),
@@ -777,8 +807,15 @@ impl TransmissionState {
         if (flags & NBD_CMD_FLAG_FUA) != 0 && (self.eflags & NBD_FLAG_SEND_FUA) == 0 {
             return libc::EINVAL;
         }
-        if (cmd == NBD_CMD_WRITE || cmd == NBD_CMD_READ) && count as usize > MAX_REQUEST_SIZE {
-            return libc::ENOMEM;
+        if cmd == NBD_CMD_WRITE || cmd == NBD_CMD_READ {
+            if let Some(limit) = self.max_io_size {
+                if count > limit {
+                    return libc::EINVAL;
+                }
+            }
+            if count as usize > MAX_REQUEST_SIZE {
+                return libc::ENOMEM;
+            }
         }
         if cmd == NBD_CMD_FLUSH && (self.eflags & NBD_FLAG_SEND_FLUSH) == 0 {
             return libc::EINVAL;
@@ -828,6 +865,21 @@ pub fn read_request<R: Read>(
     reader: &mut R,
     scratch: &mut Vec<u8>,
 ) -> (ReadRequestOutcome, Option<ParsedRequest>) {
+    read_request_into(state, reader, |needed| {
+        if scratch.len() < needed {
+            scratch.try_reserve(needed - scratch.len()).ok()?;
+            scratch.resize(needed, 0);
+        }
+        Some(&mut scratch[..needed])
+    })
+}
+
+/// The worker supplies aligned storage; keep the public Vec-based entry point.
+pub(super) fn read_request_into<'a, R: Read>(
+    state: &TransmissionState,
+    reader: &mut R,
+    scratch: impl FnOnce(usize) -> Option<&'a mut [u8]>,
+) -> (ReadRequestOutcome, Option<ParsedRequest>) {
     let Some(_guard) = lock_conn(&state.read_lock, state) else {
         return (ReadRequestOutcome::Dead, None);
     };
@@ -876,54 +928,20 @@ pub fn read_request<R: Read>(
     }
 
     let mut pre_error = state.validate_request(cmd, flags, offset, count);
-    if pre_error != 0 {
-        if cmd == NBD_CMD_WRITE && !skip_write_payload(reader, count as usize) {
-            state.mark_dead();
-            return (ReadRequestOutcome::Dead, None);
-        }
-        return (
-            ReadRequestOutcome::Request,
-            Some(ParsedRequest {
-                cookie,
-                cmd,
-                flags,
-                offset,
-                count,
-                pre_error,
-            }),
-        );
-    }
-
-    if cmd == NBD_CMD_READ || cmd == NBD_CMD_WRITE {
-        let needed = count as usize;
-        if scratch.len() < needed {
-            if scratch.try_reserve(needed - scratch.len()).is_err() {
-                pre_error = libc::ENOMEM;
-                if cmd == NBD_CMD_WRITE && !skip_write_payload(reader, needed) {
+    if pre_error == 0 && matches!(cmd, NBD_CMD_READ | NBD_CMD_WRITE) {
+        match scratch(count as usize) {
+            Some(buf) => {
+                if cmd == NBD_CMD_WRITE && !matches!(read_msg_or_eof(reader, buf), Ok(true)) {
                     state.mark_dead();
                     return (ReadRequestOutcome::Dead, None);
                 }
-                return (
-                    ReadRequestOutcome::Request,
-                    Some(ParsedRequest {
-                        cookie,
-                        cmd,
-                        flags,
-                        offset,
-                        count,
-                        pre_error,
-                    }),
-                );
             }
-            scratch.resize(needed, 0);
+            None => pre_error = libc::ENOMEM,
         }
-        if cmd == NBD_CMD_WRITE
-            && needed > 0
-            && !matches!(read_msg_or_eof(reader, &mut scratch[..needed]), Ok(true))
-        {
-            state.mark_dead();
-            return (ReadRequestOutcome::Dead, None);
-        }
+    }
+    if pre_error != 0 && cmd == NBD_CMD_WRITE && !skip_write_payload(reader, count as usize) {
+        state.mark_dead();
+        return (ReadRequestOutcome::Dead, None);
     }
 
     (
@@ -934,7 +952,7 @@ pub fn read_request<R: Read>(
             flags,
             offset,
             count,
-            pre_error: 0,
+            pre_error,
         }),
     )
 }
@@ -1157,21 +1175,23 @@ pub fn finish_request<W: Write>(
         return FinishStatus::Done(true);
     }
 
-    let dead = if !state.structured_replies
-        || (req.cmd != NBD_CMD_READ && req.cmd != NBD_CMD_BLOCK_STATUS)
-    {
-        let slice = if req.cmd == NBD_CMD_READ && errno == 0 {
-            &scratch[..req.count as usize]
+    let dead = {
+        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+        if !state.structured_replies || (req.cmd != NBD_CMD_READ && req.cmd != NBD_CMD_BLOCK_STATUS)
+        {
+            let slice = if req.cmd == NBD_CMD_READ && errno == 0 {
+                &scratch[..req.count as usize]
+            } else {
+                &[]
+            };
+            send_simple_reply(state, writer, req, slice, errno)
+        } else if errno != 0 {
+            send_structured_error(state, writer, req, errno)
+        } else if req.cmd == NBD_CMD_READ {
+            send_structured_read(state, writer, req, &scratch[..req.count as usize])
         } else {
-            &[]
-        };
-        send_simple_reply(state, writer, req, slice, errno)
-    } else if errno != 0 {
-        send_structured_error(state, writer, req, errno)
-    } else if req.cmd == NBD_CMD_READ {
-        send_structured_read(state, writer, req, &scratch[..req.count as usize])
-    } else {
-        send_structured_block_status(state, writer, req, extents_buf)
+            send_structured_block_status(state, writer, req, extents_buf)
+        }
     };
     FinishStatus::Done(dead)
 }
@@ -1187,5 +1207,17 @@ mod tests {
         assert_eq!(nbd_errno(libc::ESTALE, 0), NBD_EIO);
         assert_eq!(nbd_errno(libc::EIO, 0), NBD_EIO);
         assert_eq!(nbd_errno(libc::EINVAL, 0), NBD_EINVAL);
+    }
+
+    #[test]
+    fn open_export_errors_map_by_errno_instead_of_always_unknown() {
+        assert_eq!(nbd_open_reply_error(libc::ENOENT), NBD_REP_ERR_UNKNOWN);
+        assert_eq!(nbd_open_reply_error(libc::EACCES), NBD_REP_ERR_POLICY);
+        assert_eq!(nbd_open_reply_error(libc::EPERM), NBD_REP_ERR_POLICY);
+        assert_eq!(nbd_open_reply_error(libc::EROFS), NBD_REP_ERR_POLICY);
+        assert_eq!(nbd_open_reply_error(libc::EINVAL), NBD_REP_ERR_INVALID);
+        assert_eq!(nbd_open_reply_error(libc::ENOTSUP), NBD_REP_ERR_UNSUP);
+        assert_eq!(nbd_open_reply_error(libc::EIO), NBD_REP_ERR_PLATFORM);
+        assert_eq!(nbd_open_reply_error(libc::EBUSY), NBD_REP_ERR_PLATFORM);
     }
 }

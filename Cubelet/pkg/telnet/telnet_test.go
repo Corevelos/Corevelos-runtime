@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -479,4 +480,95 @@ func TestTelnetDeadlineKeepsLastAttemptError(t *testing.T) {
 	assert.True(t, ret.IsErrorCode(bErr, errorcode.ErrorCode_PortBindingFailed))
 	assert.Contains(t, bErr.Error(), context.DeadlineExceeded.Error())
 	assert.Contains(t, bErr.Error(), "connection refused")
+	assert.Contains(t, bErr.Error(), fmt.Sprintf("tcp localhost:%d", cfg.Port))
+}
+
+func TestProbeConfigTarget(t *testing.T) {
+	var nilCfg *ProbeConfig
+	assert.Equal(t, "", nilCfg.Target())
+	assert.Equal(t, "tcp 10.0.0.2:8080", (&ProbeConfig{Action: ActionTCPSocket, Addr: "10.0.0.2", Port: 8080}).Target())
+	assert.Equal(t, "http http://10.0.0.2:8080/healthz", (&ProbeConfig{
+		Action: ActionHTTPGet,
+		Addr:   "10.0.0.2",
+		Port:   8080,
+		HttpGetRequest: &http.Request{
+			URL: &url.URL{Scheme: "http", Host: "10.0.0.2:8080", Path: "/healthz"},
+		},
+	}).Target())
+	assert.Equal(t, "http 10.0.0.2:8080", (&ProbeConfig{Action: ActionHTTPGet, Addr: "10.0.0.2", Port: 8080}).Target())
+	assert.Equal(t, "ping 10.0.0.2", (&ProbeConfig{Action: ActionPing, Addr: "10.0.0.2"}).Target())
+	assert.Equal(t, "ping(udp) 10.0.0.2", (&ProbeConfig{Action: ActionPing, Addr: "10.0.0.2", PingUDP: true}).Target())
+}
+
+func TestTelnetOuterCtxTimeoutRecordsLastError(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		assert.FailNow(t, err.Error())
+	}
+	port := testGetPort(l.Addr().String())
+	l.Close()
+
+	cfg := &ProbeConfig{
+		Addr:             "127.0.0.1",
+		Port:             port,
+		Timeout:          5 * time.Second,
+		Period:           5 * time.Millisecond,
+		SuccessThreshold: 1,
+		FailureThreshold: 1 << 20,
+		Action:           ActionTCPSocket,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+
+	bTimeout, _ := wait(ctx, Telnet(ctx, cfg))
+	assert.True(t, bTimeout)
+	if assert.NotNil(t, cfg.LastError()) {
+		assert.Contains(t, cfg.LastError().Error(), "connection refused")
+	}
+}
+
+func TestDeadlineErrorDistinguishesCanceledFromTimeout(t *testing.T) {
+	cfg := &ProbeConfig{Action: ActionTCPSocket, Addr: "10.0.0.2", Port: 8080}
+	canceled := deadlineError(cfg, context.Canceled, fmt.Errorf("connection refused"))
+	assert.Contains(t, canceled.Error(), "probe tcp 10.0.0.2:8080 canceled:")
+	assert.Contains(t, canceled.Error(), "connection refused")
+
+	timedOut := deadlineError(cfg, context.DeadlineExceeded, fmt.Errorf("connection refused"))
+	assert.Contains(t, timedOut.Error(), "probe tcp 10.0.0.2:8080 timed out:")
+}
+
+func TestDoHTTPGetClosesConnection(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusNoContent, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			closed := make(chan struct{}, 1)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}))
+			srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					select {
+					case closed <- struct{}{}:
+					default:
+					}
+				}
+			}
+			srv.Start()
+			defer srv.Close()
+
+			req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+			assert.NoError(t, err)
+			err, _ = doHTTPGet(req, time.Second, "cubebox")
+			if status < http.StatusBadRequest {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err)
+			}
+
+			select {
+			case <-closed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("probe left its connection open")
+			}
+		})
+	}
 }

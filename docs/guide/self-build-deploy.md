@@ -369,6 +369,8 @@ Build-performance knobs (all optional):
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID and runtime files directory |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | Process stdout/stderr log directory |
 
+Manage node-local egress settings only in each compute node's `Cubelet/dynamicconf/conf.yaml`. See [platform global egress policy](./network-policy.md#platform-global-egress-policy) for denylist, operator grants, and DNS-learn switch semantics, including upgrade preserve and the fresh-install default `true`.
+
 ### Database and Cache
 
 | Variable | Default | Description |

@@ -1,3 +1,74 @@
+{{- $legacyS3lvol := .Values.cubeS3lvol | default dict }}
+{{- if $legacyS3lvol.enabled }}
+{{- fail "cubeS3lvol.enabled=true: CubeS3lvol (backend=s3) was removed in v1.0.0. Use cubeCubestor.enabled=true (backend=cubestor) or cubeJuiceFS.enabled=true (backend=jfs) for cross-node workloads" }}
+{{- end }}
+{{- if .Release.IsUpgrade }}
+{{- /* Match the old chart's release/component labels, even if fullnameOverride
+changes. A zero replica count does not prove that terminating pods have exited. */}}
+{{- range $kind := list "Deployment" "ReplicaSet" "Pod" }}
+{{- $version := ternary "v1" "apps/v1" (eq $kind "Pod") }}
+{{- $objects := lookup $version $kind $.Release.Namespace "" }}
+{{- include "cube.requireLifecycleDrain" (dict "release" $.Release "kind" $kind "items" $objects.items) }}
+{{- end }}
+{{- /* The old chart ran cube-s3lvol as a sidecar of the operator-created
+per-node StatefulSet, so there is no single StatefulSet name to look up; list
+by release label instead. Pods are checked too because a terminating pod can
+outlive its updated StatefulSet template. */}}
+{{- $legacyS3lvolFound := false }}
+{{- range $sts := (lookup "apps/v1" "StatefulSet" .Release.Namespace "").items }}
+{{- if eq (index ($sts.metadata.labels | default dict) "app.kubernetes.io/instance") $.Release.Name }}
+{{- range $c := ((($sts.spec).template).spec).containers }}
+{{- if eq $c.name "cube-s3lvol" }}
+{{- $legacyS3lvolFound = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $pod := (lookup "v1" "Pod" .Release.Namespace "").items }}
+{{- if eq (index ($pod.metadata.labels | default dict) "app.kubernetes.io/instance") $.Release.Name }}
+{{- range $c := ($pod.spec).containers }}
+{{- if eq $c.name "cube-s3lvol" }}
+{{- $legacyS3lvolFound = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $secret := (lookup "v1" "Secret" .Release.Namespace "").items }}
+{{- if and (eq (index ($secret.metadata.labels | default dict) "app.kubernetes.io/instance") $.Release.Name) (eq (index ($secret.metadata.labels | default dict) "app.kubernetes.io/component") "cube-s3lvol") }}
+{{- $legacyS3lvolFound = true }}
+{{- end }}
+{{- end }}
+{{- if and $legacyS3lvolFound (not (((.Values.migration).s3lvolRemovalAck) | default false)) }}
+{{- fail "this release still runs cube-s3lvol sidecars or keeps its Secret. CubeS3lvol (backend=s3) was removed in v1.0.0 and upgrading removes that sidecar, so existing s3 resources can no longer be restored. Drain or delete those sandboxes/snapshots (there is no in-place s3 data migration), then rerun with --set migration.s3lvolRemovalAck=true to confirm" }}
+{{- end }}
+{{- end }}
+{{- $proxy := eq (include "cube.proxyEnabled" .) "true" -}}
+{{- if $proxy }}
+{{- $addr := include "cube.cubemastercliMasterEndpoint" . -}}
+{{- $port := last (splitList ":" $addr) | int -}}
+{{- if or (not (regexMatch `^([A-Za-z0-9.-]+|\[[A-Fa-f0-9:]+\]):[0-9]{1,5}$` $addr)) (lt $port 1) (gt $port 65535) }}
+{{- fail "CubeProxy requires a trusted CubeMaster endpoint as host:port without a scheme" }}
+{{- end }}
+{{- end }}
+{{- range $source, $entries := dict "global.env" .Values.global.env "controlPlane.master.env" .Values.controlPlane.master.env "controlPlane.api.env" .Values.controlPlane.api.env "cubeNode.env" .Values.cubeNode.env }}
+{{- range $entries }}
+{{- if hasPrefix "CUBE_IDLE_" .name }}
+{{- fail (printf "%s must not override %s" $source .name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $proxyTraceEndpoint := .Values.cubeProxy.tracing.endpoint | default "" | trim -}}
+{{- if and $proxyTraceEndpoint (not (regexMatch "^http://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]+)?(/[^[:space:]#]*)?$" $proxyTraceEndpoint)) }}
+{{- fail "cubeProxy.tracing.endpoint must be empty or an http:// OTLP traces URL" }}
+{{- end }}
+{{- if $proxyTraceEndpoint }}
+{{- $authority := regexFind "^[^/]+" (trimPrefix "http://" $proxyTraceEndpoint) }}
+{{- $port := regexFind ":[0-9]+$" $authority }}
+{{- $portNumber := regexReplaceAll "^:0*" $port "" | int64 }}
+{{- if and $port (or (lt $portNumber (int64 1)) (gt $portNumber (int64 65535))) }}
+{{- fail "cubeProxy.tracing.endpoint port must be between 1 and 65535" }}
+{{- end }}
+{{- end }}
 {{- $computeSelector := .Values.placement.compute.nodeSelector -}}
 {{- if hasKey .Values.cubeNode "workloadMode" }}
 {{- fail "cubeNode.workloadMode was removed; use nodeRollout, and drain and remove legacy DaemonSets before upgrading" }}
@@ -92,6 +163,22 @@ S3 and every replica builds to its own node-local disk. */ -}}
 {{- end }}
 {{- if and (eq (include "cube.globalEnvS3State" .) "absent") (ne (include "cube.artifactS3Injectable" .) "true") }}
 {{- fail "controlPlane.artifactStore.s3Backed=true requires a complete CUBE_S3_* set to reach BOTH the cube-master and cube-templatecenter pods: set CUBE_S3_ENDPOINT+BUCKET+ACCESS_KEY_ID+SECRET_ACCESS_KEY in global.env, or make them chart-injectable via volumeS3.endpoint+accessKeyId+secretAccessKey or the builtin minio (volumeS3.existingSecret only ships a volume-s3.conf file and cannot feed env injection -- combine it with global.env)" }}
+{{- end }}
+{{- end }}
+{{- $callback := .Values.controlPlane.templateCallback | default dict }}
+{{- if and .Values.controlPlane.enabled (not $callback.existingSecret) (ne ($callback.existingSecretKey | default "token") "token") }}
+{{- fail "controlPlane.templateCallback.existingSecretKey requires controlPlane.templateCallback.existingSecret" }}
+{{- end }}
+{{- if and .Values.controlPlane.enabled $callback.existingSecret }}
+{{- if eq $callback.existingSecret (include "cube.secretName" .) }}
+{{- fail "controlPlane.templateCallback.existingSecret must be different from the chart-managed release Secret" }}
+{{- end }}
+{{- range $source, $entries := dict "global.env" .Values.global.env "controlPlane.master.env" .Values.controlPlane.master.env "controlPlane.templateCenter.env" $templateCenter.env }}
+{{- range $entries }}
+{{- if eq .name "CUBE_TEMPLATE_CALLBACK_TOKEN" }}
+{{- fail (printf "%s must not override CUBE_TEMPLATE_CALLBACK_TOKEN when controlPlane.templateCallback.existingSecret is set" $source) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- if hasKey $templateCenter "buildMode" }}
@@ -201,8 +288,22 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "controlPlane.templateCenter.service.nodePort must be empty when service.type is ClusterIP" }}
 {{- end }}
 {{- $tcScratch := $templateCenter.scratch | default dict -}}
-{{- if and .Values.controlPlane.enabled ($tcScratch.enabled | default false) (not ($tcScratch.size | default "")) }}
-{{- fail "controlPlane.templateCenter.scratch.size is required when controlPlane.templateCenter.scratch.enabled=true" }}
+{{- if and .Values.controlPlane.enabled $tcScratch.enabled }}
+{{- if and (hasKey $tcScratch "hostPath") (not (kindIs "string" $tcScratch.hostPath)) }}
+{{- fail "controlPlane.templateCenter.scratch.hostPath must be a string" }}
+{{- else if $tcScratch.hostPath }}
+{{- $path := $tcScratch.hostPath }}
+{{- if or (not (regexMatch "^/[A-Za-z0-9._/-]+$" $path)) (ne (clean $path) $path) }}
+{{- fail "controlPlane.templateCenter.scratch.hostPath must be a clean absolute path other than / using only letters, digits, dots, underscores, hyphens and slashes" }}
+{{- end }}
+{{- range (concat $globalEnv ($templateCenter.env | default list)) }}
+{{- if eq .name "CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID" }}
+{{- fail "CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID is reserved when controlPlane.templateCenter.scratch.hostPath is set" }}
+{{- end }}
+{{- end }}
+{{- else if not $tcScratch.size }}
+{{- fail "controlPlane.templateCenter.scratch.size is required for an ephemeral scratch PVC" }}
+{{- end }}
 {{- end }}
 {{- if .Values.cubeNode.enabled }}
 {{- if not .Values.security.hostPID }}
@@ -286,22 +387,13 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "hostPaths.devShm must be a clean absolute path without empty, . or .. components" }}
 {{- end }}
 {{- end }}
-{{- if .Values.cubeS3lvol.enabled }}
-{{- $s3lvolShm := "/dev/shm/cube-s3lvol" }}
-{{- if or (eq $devShm $s3lvolShm) (hasPrefix (printf "%s/" $s3lvolShm) $devShm) }}
-{{- fail "hostPaths.devShm must not be /dev/shm/cube-s3lvol or a path inside it; cube-s3lvol mounts that directory as its own /dev/shm" }}
-{{- end }}
-{{- end }}
 {{- end }}
 {{- if hasKey (.Values.images | default dict) "pause" }}
 {{- fail "images.pause was removed; Big Pod placeholder slots (cube-slot-*) are gone. Remove images.pause from your values." }}
 {{- end }}
 {{- /* Only fail on non-zero nested db: old chart defaults shipped db:0, and helm upgrade keeps those keys in release values. */}}
 {{- if and (hasKey ((.Values.cubeProxy).redis | default dict) "db") (ne (((.Values.cubeProxy).redis).db | default 0 | int) 0) }}
-{{- fail "cubeProxy.redis.db was removed; set top-level redis.db instead (Master / Proxy / LCM / Ops share one logical DB)." }}
-{{- end }}
-{{- if and (hasKey ((.Values.lifecycleManager).redis | default dict) "db") (ne (((.Values.lifecycleManager).redis).db | default 0 | int) 0) }}
-{{- fail "lifecycleManager.redis.db was removed; set top-level redis.db instead (Master / Proxy / LCM / Ops share one logical DB)." }}
+{{- fail "cubeProxy.redis.db was removed; set top-level redis.db instead (Master / Proxy / Ops share one logical DB)." }}
 {{- end }}
 {{- if hasKey (.Values.cubeNode | default dict) "placeholderSlots" }}
 {{- fail "cubeNode.placeholderSlots was removed; Big Pod no longer reserves cube-slot-1..6. Remove cubeNode.placeholderSlots from your values." }}
@@ -377,7 +469,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if and (or (eq (include "cube.redisBuiltinEnabled" .) "true") .Values.redis.host .Values.redis.clusterNodes (eq (include "cube.redisSentinelEnabled" .) "true")) (hasPrefix "CHANGE_ME" (default "" .Values.redis.password)) }}
 {{- fail "redis.password still equals the CHANGE_ME_* default sentinel. Override it before deploying." }}
 {{- end }}
-{{- /* redis.db fans out to Master / Proxy / LCM / Ops; reject non-integer and out-of-range values at render time. */ -}}
+{{- /* redis.db fans out to Master / Proxy / Ops; reject non-integer and out-of-range values at render time. */ -}}
 {{- $redisDBRaw := .Values.redis.db | default 0 -}}
 {{- $redisDB := $redisDBRaw | int -}}
 {{- if or (not (eq ($redisDBRaw | toString) ($redisDB | toString))) (lt $redisDB 0) (gt $redisDB 15) }}
@@ -439,14 +531,11 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- end }}
-{{- if hasKey .Values.cubeProxy "sidecar" }}
-{{- fail "cubeProxy.sidecar was removed; lifecycle coordination is handled by lifecycleManager (cube-lifecycle-manager). Remove cubeProxy.sidecar from your values." }}
-{{- end }}
 {{- if hasKey .Values.cubeProxy "hostNetwork" }}
 {{- fail "cubeProxy.hostNetwork was removed; CubeProxy always runs on the Pod network behind its Service (ClusterIP / NodePort / LoadBalancer; Ingress optional). Remove cubeProxy.hostNetwork from your values." }}
 {{- end }}
-{{- if and .Values.lifecycleManager.adminToken (lt (len .Values.lifecycleManager.adminToken) 16) }}
-{{- fail "lifecycleManager.adminToken must be empty for auto-generation or at least 16 characters when explicitly set" }}
+{{- if and .Values.cubeProxy.adminToken (not (regexMatch `^[A-Za-z0-9_-]{16,256}$` .Values.cubeProxy.adminToken)) }}
+{{- fail "cubeProxy.adminToken must be empty for auto-generation or contain 16-256 URL-safe characters" }}
 {{- end }}
 {{- if and .Values.cubeProxy.configureClusterDNS (eq (include "cube.proxyEnabled" .) "true") (not .Values.cubeProxy.domain) }}
 {{- fail "cubeProxy.configureClusterDNS=true requires cubeProxy.domain" }}
@@ -456,47 +545,6 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- if and .Values.cubeProxy.domain (hasPrefix "*." .Values.cubeProxy.domain) }}
 {{- fail "cubeProxy.domain must be the base domain (for example sandbox.example.com), not a wildcard" }}
-{{- end }}
-{{- if ne (include "cube.lifecycleManagerEnabled" .) "true" }}
-{{- fail "cubeProxy.enabled=true requires lifecycleManager.enabled=true (cube-lifecycle-manager replaces the obsolete cube-proxy-sidecar)" }}
-{{- end }}
-{{- if eq (include "cube.lifecycleManagerEnabled" .) "true" }}
-{{- $leaderElection := .Values.lifecycleManager.leaderElection | default dict -}}
-{{- if and (hasKey $leaderElection "enabled") (not (kindIs "bool" $leaderElection.enabled)) }}
-{{- fail "lifecycleManager.leaderElection.enabled must be a boolean" }}
-{{- end }}
-{{- if and (ge (int .Values.lifecycleManager.replicas) 2) (ne (printf "%v" $leaderElection.enabled) "true") }}
-{{- fail "lifecycleManager.replicas>=2 requires lifecycleManager.leaderElection.enabled=true" }}
-{{- end }}
-{{- if $leaderElection.enabled }}
-{{- if or (empty $leaderElection.leaseTTL) (empty $leaderElection.renewInterval) (empty $leaderElection.retryInterval) }}
-{{- fail "lifecycleManager.leaderElection.enabled=true requires leaseTTL, renewInterval, and retryInterval" }}
-{{- end }}
-{{- $renew := $leaderElection.renewInterval | toString -}}
-{{- $lease := $leaderElection.leaseTTL | toString -}}
-{{- $retry := $leaderElection.retryInterval | toString -}}
-{{- if or (not (regexMatch `^[0-9]+s$` $renew)) (not (regexMatch `^[0-9]+s$` $lease)) (not (regexMatch `^[0-9]+s$` $retry)) }}
-{{- fail "lifecycleManager.leaderElection.leaseTTL, renewInterval, and retryInterval must be integer seconds (e.g. 10s)" }}
-{{- end }}
-{{- $renewSec := trimSuffix "s" $renew | int -}}
-{{- $leaseSec := trimSuffix "s" $lease | int -}}
-{{- $retrySec := trimSuffix "s" $retry | int -}}
-{{- if ge (mul $renewSec 2) $leaseSec }}
-{{- fail "lifecycleManager.leaderElection.renewInterval must be less than half of leaseTTL" }}
-{{- end }}
-{{- if ge $retrySec $leaseSec }}
-{{- fail "lifecycleManager.leaderElection.retryInterval must be less than leaseTTL" }}
-{{- end }}
-{{- end }}
-{{- if not (include "cube.masterEndpoint" .) }}
-{{- fail "lifecycleManager.enabled=true requires a CubeMaster endpoint (controlPlane.master or externalControlPlane.masterEndpoint)" }}
-{{- end }}
-{{- if and (not (eq (include "cube.redisBuiltinEnabled" .) "true")) (not .Values.redis.host) (not .Values.redis.clusterNodes) (ne (include "cube.redisSentinelEnabled" .) "true") (not .Values.lifecycleManager.redis.host) (not .Values.cubeProxy.redis.host) }}
-{{- fail "lifecycleManager.enabled=true requires redis.host, redis.masterName, redis.clusterNodes, lifecycleManager.redis.host, or cubeProxy.redis.host when redis.enabled=false" }}
-{{- end }}
-{{- if not .Values.images.lifecycleManager.repository }}
-{{- fail "lifecycleManager.enabled=true requires images.lifecycleManager.repository" }}
-{{- end }}
 {{- end }}
 {{- end }}
 {{- if and .Values.webui.enabled .Values.controlPlane.enabled (ne (include "cube.opsEnabled" .) "true") }}
@@ -522,6 +570,14 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if not .Values.cubeEgress.network.ingressInterface }}
 {{- fail "cubeEgress.network.ingressInterface is required" }}
 {{- end }}
+{{- $egressAdminPort := int (.Values.cubeEgress.adminPort | default 9091) -}}
+{{- $egressMetricsPort := int (.Values.cubeEgress.metricsPort | default 19091) -}}
+{{- if or (lt $egressMetricsPort 1) (gt $egressMetricsPort 65535) }}
+{{- fail "cubeEgress.metricsPort must be between 1 and 65535" }}
+{{- end }}
+{{- if eq $egressMetricsPort $egressAdminPort }}
+{{- fail "cubeEgress.metricsPort must differ from cubeEgress.adminPort" }}
+{{- end }}
 {{- if .Values.volumeCos.enabled }}
 {{- if and (not .Values.volumeCos.existingSecret) (or (not .Values.volumeCos.secretId) (not .Values.volumeCos.secretKey) (not .Values.volumeCos.bucket)) }}
 {{- fail "volumeCos.enabled=true requires volumeCos.existingSecret or volumeCos.secretId/secretKey/bucket" }}
@@ -540,32 +596,16 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if and (eq (include "cube.minioBuiltinEnabled" .) "true") .Values.minio.rootPassword (lt (len (printf "%s" .Values.minio.rootPassword)) 8) }}
 {{- fail "minio.rootPassword must be at least 8 characters when set (leave empty to generate one)" }}
 {{- end }}
-{{- if eq (include "cube.s3lvolEnabled" .) "true" }}
-{{- if not ((.Values.images.cubeS3lvol).repository) }}
-{{- fail "cubeS3lvol.enabled=true requires images.cubeS3lvol.repository" }}
+{{- if .Values.volumeJuicefs.enabled }}
+{{- $vjMetaURL := trim (toString (.Values.volumeJuicefs.metaURL | default "")) }}
+{{- if not $vjMetaURL }}
+{{- fail "volumeJuicefs.enabled=true requires volumeJuicefs.metaURL" }}
 {{- end }}
-{{- $s3lvolBucket := include "cube.s3lvolEffectiveBucket" . }}
-{{- if eq $s3lvolBucket "cube-volumes" }}
-{{- fail "cubeS3lvol must not share the S3 volume plugin bucket (cube-volumes); set cubeS3lvol.s3.bucket" }}
+{{- if or (regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]+@" $vjMetaURL) (regexMatch "(?i)[?&]password=[^&]+" $vjMetaURL) }}
+{{- fail "volumeJuicefs.metaURL must not embed a password; store it in metaPasswordSecretName (a Secret with key meta-password)" }}
 {{- end }}
-{{- $volBucket := ((.Values.volumeS3).bucket) | default "" }}
-{{- if and (ne $volBucket "") (eq $s3lvolBucket $volBucket) }}
-{{- fail "cubeS3lvol.s3.bucket must not equal volumeS3.bucket; cube-s3lvol must use its own bucket" }}
-{{- end }}
-{{- $s3lvolS3 := default dict ((.Values.cubeS3lvol).s3) }}
-{{- if eq (($s3lvolS3.existingSecret) | default "") "" }}
-{{- if eq (include "cube.s3lvolEffectiveEndpoint" .) "" }}
-{{- fail "cubeS3lvol.enabled=true requires cubeS3lvol.s3.endpoint, volumeS3.endpoint, cubeS3lvol.s3.existingSecret, or chart MinIO" }}
-{{- end }}
-{{- if ne (include "cube.s3lvolHasResolvedCreds" .) "true" }}
-{{- fail "cubeS3lvol.enabled=true requires S3 credentials: cubeS3lvol.s3.existingSecret, cubeS3lvol.s3.accessKeyId+secretAccessKey, volumeS3.accessKeyId+secretAccessKey, or chart MinIO" }}
-{{- end }}
-{{- $s3lvolQuoteCheck := list ($s3lvolS3.accessKeyId | default "") ($s3lvolS3.secretAccessKey | default "") ($s3lvolS3.bucket | default "cube-s3lvol") }}
-{{- range $s3lvolQuoteCheck }}
-{{- if contains "\"" (. | toString) }}
-{{- fail "cubeS3lvol.s3 values must not contain double quotes (s3.cfg is double-quoted TOML)" }}
-{{- end }}
-{{- end }}
+{{- if not .Values.volumeJuicefs.metaPasswordSecretName }}
+{{- fail "volumeJuicefs.enabled=true requires volumeJuicefs.metaPasswordSecretName (a Secret with key meta-password)" }}
 {{- end }}
 {{- end }}
 {{- if eq (include "cube.juicefsEnabled" .) "true" }}
@@ -663,7 +703,253 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- end }}
+{{- $cubestorNode := eq (include "cube.cubestorEnabled" .) "true" }}
+{{- $cubestorControl := eq (include "cube.cubestorControlEnabled" .) "true" }}
+{{- if and (not .Values.controlPlane.enabled) .Values.cubeNode.enabled ((.Values.cubeCubestor).enabled) (ne ((((.Values.cubeCubestor).metadata).url) | default "") "") (eq ((((.Values.cubeCubestor).storage).bucket) | default "") "") }}
+{{- fail "compute-only Cubestor with cubeCubestor.metadata.url also requires cubeCubestor.storage.bucket (and credentials)" }}
+{{- end }}
+{{- if or $cubestorNode $cubestorControl }}
+{{- $cs := .Values.cubeCubestor }}
+{{- $meta := default dict $cs.metadata }}
+{{- $storage := default dict $cs.storage }}
+{{- $fe := default dict $cs.frontend }}
+{{- $dm := default dict $cs.daemon }}
+{{- $csLocalDir := include "cube.cubestorLocalDir" . }}
+{{- $csShareDir := include "cube.cubestorShareDir" . }}
+{{- $csCacheDir := include "cube.cubestorCacheDir" . }}
+{{- if and $cubestorNode (not .Values.images.cubestord.repository) }}
+{{- fail "cubeCubestor.enabled=true requires images.cubestord.repository" }}
+{{- end }}
+{{- if not .Values.images.juicefs.repository }}
+{{- fail "cubeCubestor.enabled=true requires images.juicefs.repository" }}
+{{- end }}
+{{- if not $cs.volumeName }}
+{{- fail "cubeCubestor.volumeName is required" }}
+{{- end }}
+{{- if or (contains "\"" $cs.volumeName) (contains "\n" $cs.volumeName) }}
+{{- fail "cubeCubestor.volumeName must not contain quotes or newlines" }}
+{{- end }}
+{{- $dataPrefix := printf "%s/" (trimSuffix "/" .Values.hostPaths.dataCubelet) }}
+{{- range $entry := list (dict "key" "localDir" "val" $csLocalDir) (dict "key" "shareDir" "val" $csShareDir) (dict "key" "cacheDir" "val" $csCacheDir) }}
+{{- if or (not (regexMatch "^/[A-Za-z0-9._/-]+$" $entry.val)) (not (hasPrefix $dataPrefix $entry.val)) }}
+{{- fail (printf "cubeCubestor.%s must be an absolute child of hostPaths.dataCubelet" $entry.key) }}
+{{- end }}
+{{- range $component := splitList "/" (trimPrefix "/" $entry.val) }}
+{{- if or (eq $component "") (eq $component ".") (eq $component "..") }}
+{{- fail (printf "cubeCubestor.%s must be a clean absolute path without empty, . or .. components" $entry.key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $csDirs := list (dict "key" "localDir" "val" $csLocalDir) (dict "key" "shareDir" "val" $csShareDir) (dict "key" "cacheDir" "val" $csCacheDir) }}
+{{- range $i, $a := $csDirs }}
+{{- range $j, $b := $csDirs }}
+{{- if lt $i $j }}
+{{- if or (eq $a.val $b.val) (hasPrefix (printf "%s/" (trimSuffix "/" $a.val)) $b.val) (hasPrefix (printf "%s/" (trimSuffix "/" $b.val)) $a.val) }}
+{{- fail (printf "cubeCubestor.%s and cubeCubestor.%s must not overlap" $a.key $b.key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if eq (include "cube.juicefsEnabled" .) "true" }}
+{{- $jfsDirs := list (dict "key" "mountPath" "val" .Values.cubeJuiceFS.mountPath) (dict "key" "cacheDir" "val" .Values.cubeJuiceFS.cacheDir) }}
+{{- range $a := $csDirs }}
+{{- range $b := $jfsDirs }}
+{{- if or (eq $a.val $b.val) (hasPrefix (printf "%s/" (trimSuffix "/" $a.val)) $b.val) (hasPrefix (printf "%s/" (trimSuffix "/" $b.val)) $a.val) }}
+{{- fail (printf "cubeCubestor.%s must not overlap cubeJuiceFS.%s" $a.key $b.key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if eq (include "cube.cubestorMetadataURL" .) (include "cube.juicefsMetadataURL" .) }}
+{{- fail "cubeCubestor and cubeJuiceFS must not share the same JuiceFS metadata URL" }}
+{{- end }}
+{{- end }}
+{{- $runDir := trimSuffix "/" ($cs.runDir | default "") }}
+{{- if or (not (regexMatch "^/[A-Za-z0-9._/-]+$" $runDir)) (eq $runDir "/") (eq $runDir "/run") (eq $runDir "/var/run") }}
+{{- fail "cubeCubestor.runDir must be a dedicated clean absolute path (not /, /run, or /var/run)" }}
+{{- end }}
+{{- range $component := splitList "/" (trimPrefix "/" $runDir) }}
+{{- if or (eq $component "") (eq $component ".") (eq $component "..") }}
+{{- fail "cubeCubestor.runDir must be a clean absolute path without empty, . or .. components" }}
+{{- end }}
+{{- end }}
+{{- $logDir := trimSuffix "/" ($cs.logDir | default "") }}
+{{- if ne $logDir "" }}
+{{- if not (regexMatch "^/[A-Za-z0-9._/-]+$" $logDir) }}
+{{- fail "cubeCubestor.logDir must be a clean absolute path" }}
+{{- end }}
+{{- range $component := splitList "/" (trimPrefix "/" $logDir) }}
+{{- if or (eq $component "") (eq $component ".") (eq $component "..") }}
+{{- fail "cubeCubestor.logDir must be a clean absolute path without empty, . or .. components" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range $opt := ($cs.mountOptions | default list) }}
+{{- $optStr := toString $opt }}
+{{- if or (eq $optStr "--writeback") (and (hasPrefix "--writeback=" $optStr) (not (has (lower (trimPrefix "--writeback=" $optStr)) (list "false" "0" "f" "no" "off")))) }}
+{{- fail "cubeCubestor.mountOptions must keep JuiceFS writeback disabled (--writeback=false)" }}
+{{- end }}
+{{- end }}
+{{- $feType := toString (($fe.type) | default "nvme") }}
+{{- if not (has $feType (list "nvme" "nbd" "ublk")) }}
+{{- fail (printf "cubeCubestor.frontend.type must be nvme, nbd, or ublk (got %q)" $feType) }}
+{{- end }}
+{{- $fePortStr := include "cube.cubestorFrontendPort" . }}
+{{- if ne $fePortStr "" }}
+{{- if not (regexMatch "^[0-9]+$" $fePortStr) }}
+{{- fail (printf "cubeCubestor.frontend.port must be an integer in 1..65535 (got %q)" $fePortStr) }}
+{{- end }}
+{{- $fePort := $fePortStr | int }}
+{{- if or (lt $fePort 1) (gt $fePort 65535) }}
+{{- fail (printf "cubeCubestor.frontend.port must be in 1..65535 (got %d)" $fePort) }}
+{{- end }}
+{{- end }}
+{{- $verifyPolicy := ($dm.verifyPolicy) | default "abort" }}
+{{- if not (has $verifyPolicy (list "off" "warn" "error" "abort" "fence")) }}
+{{- fail (printf "cubeCubestor.daemon.verifyPolicy must be one of off, warn, error, abort, fence (got %q)" $verifyPolicy) }}
+{{- end }}
+{{- range $check := list
+  (dict "name" "cubeCubestor.frontend.ioQueues" "map" $fe "key" "ioQueues" "min" 1 "max" 0)
+  (dict "name" "cubeCubestor.frontend.nbdsMax" "map" $fe "key" "nbdsMax" "min" 1 "max" 0)
+  (dict "name" "cubeCubestor.frontend.nbdMaxPart" "map" $fe "key" "nbdMaxPart" "min" 0 "max" 0)
+  (dict "name" "cubeCubestor.frontend.ublksMax" "map" $fe "key" "ublksMax" "min" 1 "max" 0)
+  (dict "name" "cubeCubestor.daemon.threads" "map" $dm "key" "threads" "min" 1 "max" 0)
+  (dict "name" "cubeCubestor.daemon.reclaim" "map" $dm "key" "reclaim" "min" 0 "max" 2)
+  (dict "name" "cubeCubestor.daemon.reclaimInterval" "map" $dm "key" "reclaimInterval" "min" 1 "max" 0)
+  (dict "name" "cubeCubestor.daemon.sharedFallbackLow" "map" $dm "key" "sharedFallbackLow" "min" 0 "max" 0)
+  (dict "name" "cubeCubestor.daemon.sharedFallbackHigh" "map" $dm "key" "sharedFallbackHigh" "min" 0 "max" 0)
+  (dict "name" "cubeCubestor.daemon.reclaimLowMB" "map" $dm "key" "reclaimLowMB" "min" 1 "max" 0)
+  (dict "name" "cubeCubestor.daemon.reclaimHighMB" "map" $dm "key" "reclaimHighMB" "min" 1 "max" 0)
+}}
+{{- if hasKey $check.map $check.key }}
+{{- $rawVal := index $check.map $check.key }}
+{{- if and (not (kindIs "invalid" $rawVal)) (ne (toString $rawVal) "") }}
+{{- $valStr := toString $rawVal }}
+{{- if kindIs "float64" $rawVal }}
+{{- $valStr = ternary (printf "%.0f" $rawVal) (printf "%v" $rawVal) (eq (float64 ($rawVal | int64)) $rawVal) }}
+{{- end }}
+{{- if not (regexMatch "^[0-9]+$" $valStr) }}
+{{- fail (printf "%s must be a non-negative integer (got %q)" $check.name (toString $rawVal)) }}
+{{- end }}
+{{- $valInt := $valStr | int }}
+{{- if lt $valInt $check.min }}
+{{- fail (printf "%s must be >= %d (got %d)" $check.name $check.min $valInt) }}
+{{- end }}
+{{- if and (gt $check.max 0) (gt $valInt $check.max) }}
+{{- fail (printf "%s must be <= %d (got %d)" $check.name $check.max $valInt) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $_ := include "cube.cubestorMemoryDeviceIdleTTL" . }}
+{{- $fbLowSet := and (hasKey $dm "sharedFallbackLow") (not (kindIs "invalid" $dm.sharedFallbackLow)) (ne (toString $dm.sharedFallbackLow) "") }}
+{{- $fbHighSet := and (hasKey $dm "sharedFallbackHigh") (not (kindIs "invalid" $dm.sharedFallbackHigh)) (ne (toString $dm.sharedFallbackHigh) "") }}
+{{- $recLowSet := and (hasKey $dm "reclaimLowMB") (not (kindIs "invalid" $dm.reclaimLowMB)) (ne (toString $dm.reclaimLowMB) "") }}
+{{- $recHighSet := and (hasKey $dm "reclaimHighMB") (not (kindIs "invalid" $dm.reclaimHighMB)) (ne (toString $dm.reclaimHighMB) "") }}
+{{- $fbLow := 2048 }}
+{{- if $fbLowSet }}{{- $fbLow = $dm.sharedFallbackLow | int }}{{- end }}
+{{- $fbHigh := 4096 }}
+{{- if $fbHighSet }}{{- $fbHigh = $dm.sharedFallbackHigh | int }}{{- else if and $fbLowSet (eq $fbLow 0) }}{{- $fbHigh = 0 }}{{- end }}
+{{- $recLow := 0 }}
+{{- if $recLowSet }}{{- $recLow = $dm.reclaimLowMB | int }}{{- end }}
+{{- $recHigh := 0 }}
+{{- if $recHighSet }}{{- $recHigh = $dm.reclaimHighMB | int }}{{- end }}
+{{- if or (lt $fbLow 0) (lt $fbHigh 0) (and $recLowSet (le $recLow 0)) (and $recHighSet (le $recHigh 0)) }}
+{{- fail "cubeCubestor.daemon sharedFallbackLow/High must be >= 0 and explicit reclaimLowMB/HighMB must be > 0" }}
+{{- end }}
+{{- if and (gt $fbHigh 0) (eq $fbLow 0) }}
+{{- fail "cubeCubestor.daemon.sharedFallbackLow must be > 0 when sharedFallbackHigh is set" }}
+{{- end }}
+{{- if and (gt $fbHigh 0) (le $fbHigh $fbLow) }}
+{{- fail (printf "cubeCubestor.daemon.sharedFallbackHigh (%d) must be greater than sharedFallbackLow (%d)" $fbHigh $fbLow) }}
+{{- end }}
+{{- if and $recLowSet $recHighSet (le $recHigh $recLow) }}
+{{- fail (printf "cubeCubestor.daemon.reclaimHighMB (%d) must be greater than reclaimLowMB (%d)" $recHigh $recLow) }}
+{{- end }}
+{{- if and $recLowSet (gt $fbLow 0) (lt $recLow (mul $fbLow 2)) }}
+{{- fail (printf "cubeCubestor.daemon.reclaimLowMB (%d) must be at least twice effective sharedFallbackLow (%d; cubestord default is 2048 MiB when unset)" $recLow $fbLow) }}
+{{- end }}
+{{- if and $recLowSet (gt $fbHigh 0) (le $recLow $fbHigh) }}
+{{- fail (printf "cubeCubestor.daemon.reclaimLowMB (%d) must be greater than effective sharedFallbackHigh (%d; cubestord default is 4096 MiB when unset)" $recLow $fbHigh) }}
+{{- end }}
+{{- if regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]+@" (($meta.url) | default "") }}
+{{- fail "cubeCubestor.metadata.url must not embed a password; put it in metadata.existingSecret/passwordKey or metadata.password" }}
+{{- end }}
+{{- if and $cubestorNode (not $cubestorControl) (eq (($meta.url) | default "") "") }}
+{{- fail "compute-only Cubestor requires cubeCubestor.metadata.url pointing at the control-plane Redis. The metadata Redis and format Job run with the control plane." }}
+{{- end }}
+{{- if eq (($meta.url) | default "") "" }}
+{{- if ne (($meta.existingSecret) | default "") "" }}
+{{- fail "cubeCubestor.metadata.existingSecret is only supported with an external metadata.url; the chart-managed dedicated Cubestor Redis uses its chart-created Secret" }}
+{{- end }}
+{{- $redis := default dict $meta.redis }}
+{{- $redisPersistence := default dict $redis.persistence }}
+{{- if not $redis.image.repository }}
+{{- fail "cubeCubestor.metadata.redis.image.repository is required for the dedicated Cubestor Redis" }}
+{{- end }}
+{{- if or (lt ($redis.port | int) 1) (gt ($redis.port | int) 65535) }}
+{{- fail "cubeCubestor.metadata.redis.port must be in 1..65535" }}
+{{- end }}
+{{- $redisSvc := default dict $redis.service }}
+{{- $redisSvcType := $redisSvc.type | default "" | toString }}
+{{- if and (ne $redisSvcType "") (not (has $redisSvcType (list "ClusterIP" "NodePort" "LoadBalancer"))) }}
+{{- fail (printf "cubeCubestor.metadata.redis.service.type must be empty, ClusterIP, NodePort, or LoadBalancer (got %q)" $redisSvcType) }}
+{{- end }}
+{{- $redisNP := $redisSvc.nodePort | default "" | toString }}
+{{- if ne $redisNP "" }}
+{{- if not (has $redisSvcType (list "NodePort" "LoadBalancer")) }}
+{{- fail (printf "cubeCubestor.metadata.redis.service.nodePort requires service.type NodePort or LoadBalancer (got %q)" $redisSvcType) }}
+{{- end }}
+{{- if not (regexMatch "^[0-9]+$" $redisNP) }}
+{{- fail (printf "cubeCubestor.metadata.redis.service.nodePort must be in 30000-32767 (got %q)" $redisNP) }}
+{{- end }}
+{{- $redisNPInt := $redisNP | int }}
+{{- if or (lt $redisNPInt 30000) (gt $redisNPInt 32767) }}
+{{- fail (printf "cubeCubestor.metadata.redis.service.nodePort must be in 30000-32767 (got %v)" $redisNP) }}
+{{- end }}
+{{- end }}
+{{- if and $redisPersistence.hostPath $redisPersistence.existingClaim }}
+{{- fail "cubeCubestor.metadata.redis.persistence.hostPath and existingClaim are mutually exclusive" }}
+{{- end }}
+{{- if and $redisPersistence.enabled (not $redisPersistence.hostPath) (not $redisPersistence.existingClaim) (not $redisPersistence.size) }}
+{{- fail "cubeCubestor.metadata.redis.persistence.size is required when the chart creates the dedicated Cubestor Redis PVC" }}
+{{- end }}
+{{- $liveCSRedis := lookup "apps/v1" "StatefulSet" .Release.Namespace (include "cube.cubestorRedisName" .) }}
+{{- if $liveCSRedis }}
+{{- $livePersistenceHash := dig "metadata" "annotations" "cube.tencent.com/cubestor-redis-persistence-hash" "" $liveCSRedis }}
+{{- $desiredPersistenceHash := include "cube.cubestorRedisPersistenceHash" . }}
+{{- if ne $livePersistenceHash $desiredPersistenceHash }}
+{{- fail "cubeCubestor.metadata.redis.persistence is immutable after the dedicated Cubestor Redis StatefulSet is created. Keep the installed values; expand the bound PVC directly when supported, or back up JuiceFS metadata and migrate to a new Redis/PVC." }}
+{{- end }}
+{{- end }}
+{{- $csDB := 0 }}
+{{- if hasKey $meta "database" }}
+{{- if not (regexMatch "^[0-9]+$" (toString $meta.database)) }}
+{{- fail "cubeCubestor.metadata.database must be an integer in 0..15 for the dedicated Cubestor Redis" }}
+{{- end }}
+{{- $csDB = $meta.database | int }}
+{{- end }}
+{{- if or (lt $csDB 0) (gt $csDB 15) }}
+{{- fail "cubeCubestor.metadata.database must be an integer in 0..15 for the dedicated Cubestor Redis" }}
+{{- end }}
+{{- end }}
+{{- if eq (($storage.bucket) | default "") "" }}
+{{- if ne (include "cube.minioBuiltinEnabled" .) "true" }}
+{{- fail "cubeCubestor.storage.bucket is required when chart-managed MinIO is disabled. Set cubeCubestor.storage.bucket plus storage.existingSecret or accessKey/secretKey, or set cubeCubestor.enabled=false." }}
+{{- end }}
+{{- else if eq (($storage.existingSecret) | default "") "" }}
+{{- if or (eq (($storage.accessKey) | default "") "") (eq (($storage.secretKey) | default "") "") }}
+{{- fail "external cubeCubestor.storage.bucket requires storage.existingSecret or storage.accessKey+secretKey" }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if eq (include "cube.opsEnabled" .) "true" }}
+{{- $opsPausedRatioRaw := index (.Values.cubeOps | default dict) "defaultPausedReleaseRatio" }}
+{{- if not (kindIs "invalid" $opsPausedRatioRaw) }}
+{{- $opsPausedRatioStr := trim (toString $opsPausedRatioRaw) }}
+{{- if and (ne $opsPausedRatioStr "") (not (regexMatch "^(?:0(?:\\.[0-9]+)?|\\.[0-9]+|1(?:\\.0+)?)$" $opsPausedRatioStr)) }}
+{{- fail (printf "cubeOps.defaultPausedReleaseRatio must be a number in [0, 1] (got %q)" $opsPausedRatioStr) }}
+{{- end }}
+{{- end }}
 {{- if hasKey (.Values.cubeOps | default dict) "persistence" }}
 {{- fail "cubeOps.persistence was removed; warehouse blobs are stored in S3 or cubeOps.store.fs.persistence. Remove cubeOps.persistence from your values (including values-tke.yaml)." }}
 {{- end }}
@@ -722,6 +1008,19 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- range $m := regexFindAll "(?mi)^-----BEGIN [A-Z ]+-----" $pem -1 }}
 {{- if not (regexMatch "^-----BEGIN CERTIFICATE-----[[:space:]]*$" (trim $m)) }}
 {{- fail (printf "trustedCACerts.certs[%d] contains a non-CERTIFICATE PEM block (%s) -- certificate blocks only; a pasted private key must not reach the registry-facing pod" $i (trim $m)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and .Release.IsUpgrade (.Values.observability).enabled (not ((.Values.observability).logs).enabled) }}
+{{- $obsFullname := include "cube.fullname" . }}
+{{- range $claim := list (printf "%s-loki-data" $obsFullname) (printf "%s-elasticsearch-data" $obsFullname) }}
+{{- $livePVC := lookup "v1" "PersistentVolumeClaim" $.Release.Namespace $claim }}
+{{- if $livePVC }}
+{{- $ownerRelease := dig "metadata" "annotations" "meta.helm.sh/release-name" "" $livePVC }}
+{{- $policy := dig "metadata" "annotations" "helm.sh/resource-policy" "" $livePVC }}
+{{- if and (eq $ownerRelease $.Release.Name) (ne $policy "keep") }}
+{{- fail (printf "observability.logs.enabled defaults to false, which would delete existing log PVC %q because it does not carry helm.sh/resource-policy: keep. Pass --set observability.logs.enabled=true to keep logs active, or annotate the PVC (kubectl -n %s annotate pvc %s helm.sh/resource-policy=keep) before disabling logs." $claim $.Release.Namespace $claim) }}
 {{- end }}
 {{- end }}
 {{- end }}

@@ -17,15 +17,19 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 thread_local! {
     static RESPONSE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    // At most one completed payload per worker, bounded by MAX_TRANSFER.
+    static WRITE_BUF: RefCell<AlignedBuf> = RefCell::new(AlignedBuf::empty());
 }
 
 use super::controller::{Controller, Target, DISCOVERY_NQN};
 use super::wire::{self, SGL_DATA_OFFSET, SGL_IN_CAPSULE, SGL_TRANSPORT};
 use crate::core::{Error, IoFlags, Session};
+use crate::io_util::AlignedBuf;
+use crate::observe;
 
 const DNR: u16 = 0x4000;
 const SUCCESS: u16 = 0;
@@ -49,7 +53,7 @@ pub struct Pending {
     pub len: u32,
     pub fua: bool,
     pub filled: u32,
-    pub buf: Vec<u8>,
+    pub buf: AlignedBuf,
 }
 
 pub enum IoJob {
@@ -138,8 +142,21 @@ pub fn on_h2c(
         return Err(ExecError::Fatal("H2C for unknown tag"));
     };
     let end = offset as usize + data.len();
-    if end > pending.buf.len() {
+    if end > pending.len as usize {
         return Err(ExecError::Fatal("H2C out of range"));
+    }
+    // Commands often arrive in a burst before any H2C data. Wait for data so
+    // consecutive transfers can reuse the same buffer even at high queue depth.
+    if pending.buf.is_empty() {
+        let Some(buf) = take_write_buf(pending.len as usize) else {
+            if !last {
+                return Err(ExecError::Fatal("cannot buffer H2C data"));
+            }
+            let cid = pending.cid;
+            pendings[slot] = None;
+            return Ok(status(cid, INTERNAL));
+        };
+        pending.buf = buf;
     }
     pending.buf[offset as usize..end].copy_from_slice(data);
     if offset == pending.filled {
@@ -211,7 +228,7 @@ fn identify(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
     let cns = (u32_at(sqe, 40) & 0xff) as u8;
     let nsid = u32_at(sqe, 4);
     let want = sgl_len(sqe).max(1) as usize;
-    if want > wire::MAX_TRANSFER {
+    if want > controller.max_transfer.max(wire::MAX_TRANSFER) {
         return status(cid, INVALID_FIELD);
     }
     let page = match cns {
@@ -242,7 +259,7 @@ fn get_log(target: &Target, controller: &Controller, cid: u16, sqe: &[u8; 64]) -
     } else {
         nbytes as usize
     };
-    if want > wire::MAX_TRANSFER {
+    if want > controller.max_transfer.max(wire::MAX_TRANSFER) {
         return status(cid, INVALID_FIELD);
     }
     let page = match lid {
@@ -303,9 +320,7 @@ fn io_cmd(
             if nsid != 1 && nsid != 0xffff_ffff {
                 return Ok(status(cid, INVALID_NS));
             }
-            Ok(map_io(cid, controller.session().flush(), || IoJob::Flush {
-                cid,
-            }))
+            Ok(run_flush(controller, cid))
         }
         0x01 | 0x02 | 0x08 => {
             if nsid != 1 {
@@ -333,12 +348,26 @@ fn read_cmd(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Result<Step, E
 }
 
 fn read_at(controller: &Controller, cid: u16, offset: u64, len: u32) -> Step {
+    let started = observe::metrics_enabled().then(Instant::now);
     let mut buf = take_response_buf(len as usize);
-    match controller
+    let result = controller
         .session()
-        .pread(&mut buf, offset, IoFlags::default())
-    {
-        Ok(()) => data_status(cid, SUCCESS, buf),
+        .pread(&mut buf, offset, IoFlags::default());
+    match result {
+        Ok(()) => {
+            if let Some(t0) = started {
+                observe::record_frontend(
+                    "nvme",
+                    controller.session().volume_stats(),
+                    0,
+                    offset,
+                    len,
+                    t0.elapsed(),
+                    0,
+                );
+            }
+            data_status(cid, SUCCESS, buf)
+        }
         Err(err) => {
             recycle_response_buf(buf);
             match err.throttle_wait() {
@@ -346,7 +375,20 @@ fn read_at(controller: &Controller, cid: u16, offset: u64, len: u32) -> Step {
                     wait,
                     job: IoJob::Read { cid, offset, len },
                 },
-                None => status(cid, nvme_status(&err)),
+                None => {
+                    if let Some(t0) = started {
+                        observe::record_frontend(
+                            "nvme",
+                            controller.session().volume_stats(),
+                            0,
+                            offset,
+                            len,
+                            t0.elapsed(),
+                            err.errno,
+                        );
+                    }
+                    status(cid, nvme_status(&err))
+                }
             }
         }
     }
@@ -372,6 +414,16 @@ pub(super) fn recycle_response_buf(buf: Vec<u8>) {
     });
 }
 
+fn take_write_buf(len: usize) -> Option<AlignedBuf> {
+    let mut buf = WRITE_BUF.with(|slot| slot.replace(AlignedBuf::empty()));
+    if len > buf.capacity() {
+        return AlignedBuf::try_new(len);
+    }
+    // Both capsule and H2C writes must fill all bytes before finish_write.
+    buf.resize(len, 0);
+    Some(buf)
+}
+
 fn write_cmd(
     controller: &Controller,
     cid: u16,
@@ -395,6 +447,10 @@ fn write_cmd(
             if data.len() != len as usize {
                 return Ok(status(cid, SGL_LEN));
             }
+            let Some(mut buf) = take_write_buf(data.len()) else {
+                return Ok(status(cid, INTERNAL));
+            };
+            buf.copy_from_slice(data);
             Ok(finish_write(
                 controller,
                 Pending {
@@ -403,12 +459,12 @@ fn write_cmd(
                     len,
                     fua,
                     filled: len,
-                    buf: data.to_vec(),
+                    buf,
                 },
             ))
         }
         SGL_TRANSPORT => {
-            if !data.is_empty() || len > wire::MAX_TRANSFER as u32 {
+            if !data.is_empty() || len > controller.max_transfer as u32 {
                 return Ok(status(cid, INVALID_FIELD));
             }
             let Some(ttag) = pendings.iter().position(|slot| slot.is_none()) else {
@@ -420,7 +476,7 @@ fn write_cmd(
                 len,
                 fua,
                 filled: 0,
-                buf: vec![0u8; len as usize],
+                buf: AlignedBuf::empty(),
             });
             Ok(Step::R2t {
                 cid,
@@ -445,40 +501,114 @@ fn write_zeroes(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Result<Ste
     Ok(run_zero(controller, cid, offset, len, fua))
 }
 
+fn run_flush(controller: &Controller, cid: u16) -> Step {
+    let started = observe::metrics_enabled().then(Instant::now);
+    let result = controller.session().flush();
+    let errno = result.as_ref().err().map(|e| e.errno).unwrap_or(0);
+    let step = map_io(cid, result, || IoJob::Flush { cid });
+    if let Some(t0) = started {
+        if !matches!(step, Step::Wait { .. }) {
+            observe::record_frontend(
+                "nvme",
+                controller.session().volume_stats(),
+                2,
+                0,
+                0,
+                t0.elapsed(),
+                errno,
+            );
+        }
+    }
+    step
+}
+
 fn run_zero(controller: &Controller, cid: u16, offset: u64, len: u32, fua: bool) -> Step {
+    let started = observe::metrics_enabled().then(Instant::now);
     let mut flags = IoFlags::default();
     if fua {
         flags.insert(IoFlags::FUA);
     }
-    map_io(
+    let result = controller.session().write_zeroes(offset, len, flags);
+    let errno = result.as_ref().err().map(|e| e.errno).unwrap_or(0);
+    let step = map_io(cid, result, || IoJob::Zero {
         cid,
-        controller.session().write_zeroes(offset, len, flags),
-        || IoJob::Zero {
-            cid,
-            offset,
-            len,
-            fua,
-        },
-    )
+        offset,
+        len,
+        fua,
+    });
+    if let Some(t0) = started {
+        if !matches!(step, Step::Wait { .. }) {
+            observe::record_frontend(
+                "nvme",
+                controller.session().volume_stats(),
+                3,
+                offset,
+                len,
+                t0.elapsed(),
+                errno,
+            );
+        }
+    }
+    step
 }
 
 fn finish_write(controller: &Controller, pending: Pending) -> Step {
+    let started = observe::metrics_enabled().then(Instant::now);
     let mut flags = IoFlags::default();
     if pending.fua {
         flags.insert(IoFlags::FUA);
     }
     let cid = pending.cid;
+    let offset = pending.offset;
+    let len = pending.len;
     let result = controller
         .session()
         .pwrite(&pending.buf, pending.offset, flags);
-    map_io(cid, result, || IoJob::Write(pending))
+    if result.is_ok() {
+        if let Some(t0) = started {
+            observe::record_frontend(
+                "nvme",
+                controller.session().volume_stats(),
+                1,
+                offset,
+                len,
+                t0.elapsed(),
+                0,
+            );
+        }
+        WRITE_BUF.with(|slot| {
+            let mut cached = slot.borrow_mut();
+            if pending.buf.capacity() >= cached.capacity() {
+                *cached = pending.buf;
+            }
+        });
+        status(cid, SUCCESS)
+    } else {
+        let errno = result.as_ref().err().map(|e| e.errno).unwrap_or(0);
+        // A rate-limited operation retains its own buffer across retries.
+        let step = map_io(cid, result, || IoJob::Write(pending));
+        if let Some(t0) = started {
+            if !matches!(step, Step::Wait { .. }) {
+                observe::record_frontend(
+                    "nvme",
+                    controller.session().volume_stats(),
+                    1,
+                    offset,
+                    len,
+                    t0.elapsed(),
+                    errno,
+                );
+            }
+        }
+        step
+    }
 }
 
 pub fn run_job(controller: &Controller, job: IoJob) -> Step {
     match job {
         IoJob::Read { cid, offset, len } => read_at(controller, cid, offset, len),
         IoJob::Write(pending) => finish_write(controller, pending),
-        IoJob::Flush { cid } => map_io(cid, controller.session().flush(), || IoJob::Flush { cid }),
+        IoJob::Flush { cid } => run_flush(controller, cid),
         IoJob::Zero {
             cid,
             offset,
@@ -492,7 +622,7 @@ fn xfer(controller: &Controller, sqe: &[u8; 64]) -> Result<(u64, u32), u16> {
     let slba = u64::from(u32_at(sqe, 40)) | (u64::from(u32_at(sqe, 44)) << 32);
     let nlb = (u32_at(sqe, 48) & 0xffff) + 1;
     let len = nlb << 9;
-    if len == 0 || len > wire::MAX_TRANSFER as u32 {
+    if len == 0 || len > controller.max_transfer as u32 {
         return Err(INVALID_FIELD);
     }
     if slba
@@ -532,7 +662,7 @@ fn id_controller(controller: &Controller) -> Vec<u8> {
         id[516..520].copy_from_slice(&1u32.to_le_bytes());
         id[520..522].copy_from_slice(&(1u16 << 3).to_le_bytes());
         id[525] = 1;
-        id[77] = 5;
+        id[77] = (controller.max_transfer / 4096).trailing_zeros() as u8;
         id[536..540].copy_from_slice(&1u32.to_le_bytes());
         let ioccsz: u32 = (64 + 16 * 1024) / 16;
         id[1792..1796].copy_from_slice(&ioccsz.to_le_bytes());
@@ -699,4 +829,96 @@ fn nul(dst: &mut [u8], src: &str) {
     dst.fill(0);
     let n = src.len().min(dst.len().saturating_sub(1));
     dst[..n].copy_from_slice(&src.as_bytes()[..n]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::local::{self, LocalBackend};
+    use crate::frontend::nvme::nqn_for_export;
+    use crate::io_util::DIRECT_IO_ALIGN;
+
+    #[test]
+    fn aligned_writes_reuse_completed_buffers_but_not_pending_payloads() {
+        let dir = std::env::temp_dir().join(format!("cubestor-nvme-buf-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        local::create(&dir, "vol", 65536, 0, 4096).unwrap();
+        let backend = Arc::new(LocalBackend::open(&dir, false).unwrap());
+        let target = Target::new(
+            backend,
+            false,
+            1,
+            super::super::wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut connect = [0; 64];
+        connect[0] = 0x7f;
+        connect[4] = 1;
+        connect[44] = 7;
+        let mut data = [0; 1024];
+        data[16..18].copy_from_slice(&u16::MAX.to_le_bytes());
+        nul(&mut data[256..512], &nqn_for_export("vol").unwrap());
+        let ctrl = target.connect(&connect, &data).queue.unwrap().controller;
+        let mut slots = [None, None];
+        let mut sqe = [0; 64];
+        sqe[32..36].copy_from_slice(&4096u32.to_le_bytes());
+        sqe[48] = 7;
+        sqe[39] = SGL_IN_CAPSULE;
+        assert!(matches!(
+            write_cmd(&ctrl, 1, &sqe, &[1; 4096], &mut slots),
+            Ok(Step::Response {
+                status: SUCCESS,
+                ..
+            })
+        ));
+        let cached = WRITE_BUF.with(|s| s.borrow().as_ptr());
+        sqe[39] = SGL_TRANSPORT;
+        for tag in 0..2 {
+            sqe[40] = (tag + 1) * 8;
+            assert!(matches!(
+                write_cmd(&ctrl, tag as u16 + 2, &sqe, &[], &mut slots),
+                Ok(Step::R2t { ttag, .. }) if ttag == tag as u16
+            ));
+            assert!(slots[tag as usize].as_ref().unwrap().buf.is_empty());
+        }
+        assert!(matches!(
+            on_h2c(&ctrl, 0, 0, false, &[2; 2048], &mut slots),
+            Ok(Step::Idle)
+        ));
+        assert!(matches!(
+            on_h2c(&ctrl, 1, 0, false, &[3; 512], &mut slots),
+            Ok(Step::Idle)
+        ));
+        for (tag, slot) in slots.iter().enumerate() {
+            let ptr = slot.as_ref().unwrap().buf.as_ptr();
+            assert_eq!(ptr as usize % DIRECT_IO_ALIGN, 0);
+            assert_eq!(ptr == cached, tag == 0);
+        }
+        // An incomplete payload must not submit stale bytes from a prior write.
+        assert!(matches!(
+            on_h2c(&ctrl, 1, 512, true, &[3; 512], &mut slots),
+            Ok(Step::Response {
+                status: DATA_XFER,
+                ..
+            })
+        ));
+        assert!(matches!(
+            on_h2c(&ctrl, 0, 2048, true, &[4; 2048], &mut slots),
+            Ok(Step::Response {
+                status: SUCCESS,
+                ..
+            })
+        ));
+        let mut actual = vec![0; 12288];
+        ctrl.session()
+            .pread(&mut actual, 0, IoFlags::default())
+            .unwrap();
+        assert_eq!(
+            actual,
+            [&[1; 4096][..], &[2; 2048], &[4; 2048], &[0; 4096]].concat()
+        );
+        target.detach_admin(&ctrl);
+        drop(ctrl);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

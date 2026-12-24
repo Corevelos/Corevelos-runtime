@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,14 +24,13 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/buildstep"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/cube_egress_ca"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/image"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/lock"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/s3store"
 	cubelog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/blobstore"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
@@ -100,18 +100,19 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	if req.Request != nil {
 		requestID = req.Request.RequestID
 	}
-	ctx, buildSpan := telemetry.Start(ctx, telemetry.SpanTemplateImageBuild, trace.WithAttributes(
-		attribute.String(telemetry.AttrJobID, jobID),
-		attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-		attribute.String(telemetry.AttrRequestID, requestID),
-	))
-	defer func() { telemetry.End(buildSpan, err) }()
+	ctx, endBuild := telemetry.Stage(ctx, telemetry.SpanTemplateImageBuild,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+		telemetry.Str(telemetry.AttrRequestID, requestID),
+	)
+	defer func() { endBuild(err) }()
 
 	logger := log.G(ctx).WithFields(map[string]any{
 		"job_id":      jobID,
 		"template_id": req.TemplateID,
 		"image":       req.SourceImageRef,
 	})
+	ctx = log.WithLogger(ctx, logger)
 
 	reporter := NewReporter()
 	defer reporter.Close()
@@ -157,8 +158,8 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	// Step 2: Pull image. Progress callbacks stream into the shared Redis
 	// live-snapshot sink so any CubeMaster replica can serve the progress query.
 	pullProgress := newPullProgressSink(ctx, jobID).withReporter(reporter)
-	prepareCtx, prepareSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImagePrepareSource,
-		trace.WithAttributes(attribute.String(telemetry.AttrJobID, jobID)))
+	prepareCtx, prepareSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateImagePrepareSource,
+		telemetry.Str(telemetry.AttrJobID, jobID))
 	source, err := image.PrepareSource(prepareCtx, image.SourceSpec{
 		ImageRef:         req.SourceImageRef,
 		RegistryUsername: req.RegistryUsername,
@@ -167,12 +168,12 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		OnPullProgress:   pullProgress.onProgress,
 	})
 	if source != nil {
-		prepareSpan.SetAttributes(
-			attribute.String(telemetry.AttrExportMode, source.ExportMode.Name()),
-			attribute.Bool(telemetry.AttrPullDeferred, source.ExportMode != image.ExportModeDocker),
+		prepareSpan.SetAttrs(
+			telemetry.Str(telemetry.AttrExportMode, source.ExportMode.Name()),
+			telemetry.Bool(telemetry.AttrPullDeferred, source.ExportMode != image.ExportModeDocker),
 		)
 	}
-	telemetry.End(prepareSpan, err)
+	prepareSpan.End(err)
 	if err != nil {
 		pullProgress.flush(false)
 		errMsg := fmt.Sprintf("pull image fail: %v", err)
@@ -184,10 +185,10 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		// Cleanup must run even if the build was canceled.
 		cleanupBase := telemetry.DetachTrace(context.Background(), ctx)
 		defer func() {
-			cleanupCtx, cleanupSpan := telemetry.StartIfTraced(cleanupBase, telemetry.SpanTemplateArtifactCleanup,
-				trace.WithAttributes(attribute.String(telemetry.AttrJobID, jobID)))
+			cleanupCtx, endCleanup := telemetry.StageIfTraced(cleanupBase, telemetry.SpanTemplateArtifactCleanup,
+				telemetry.Str(telemetry.AttrJobID, jobID))
 			source.Cleanup(cleanupCtx)
-			telemetry.End(cleanupSpan, nil)
+			endCleanup(nil)
 		}()
 	}
 	// Docker/Podman engine pulls complete inside PrepareSource; dockerless and
@@ -249,17 +250,16 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	// between goroutines; the DB session lock excludes sibling TC replicas.
 	// DB-less tests use only the in-process mutex. After waiting, reuse a
 	// READY artifact another job already produced.
-	_, waitSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageBuildLockWait,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-		))
+	_, waitSpan := telemetry.StartSpanIfTraced(ctx, telemetry.SpanTemplateImageBuildLockWait,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+	)
 	unlockLocal := artifactBuildLocks.Lock(fingerprint)
 	defer unlockLocal()
 
 	db := getDB()
 	if db == nil {
-		telemetry.End(waitSpan, nil)
+		waitSpan.End(nil)
 		return runBuildLocked(ctx, jobID, req, artifactID, fingerprint, source, reporter, caPEM, caFingerprint, envdPayload, pullProgress, pullProgressFlushed, s3CfgEnabled, s3Client, logger)
 	}
 
@@ -269,27 +269,27 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 		acquired := false
 		err := lock.WithBuildLock(ctx, db, fingerprint, func() error {
 			acquired = true
-			telemetry.End(waitSpan, nil)
+			waitSpan.End(nil)
 			return runBuildLocked(ctx, jobID, req, artifactID, fingerprint, source, reporter, caPEM, caFingerprint, envdPayload, pullProgress, pullProgressFlushed, s3CfgEnabled, s3Client, logger)
 		})
 		if acquired {
 			return err
 		}
 		if !errors.Is(err, lock.ErrBuildInProgress) {
-			telemetry.End(waitSpan, err)
+			waitSpan.End(err)
 			return err
 		}
 		logger.Infof("another replica is building spec %s, waiting to reuse", fingerprint[:16])
 
 		if existing, ok := reuseExistingArtifact(ctx, db, fingerprint, s3CfgEnabled, s3Client); ok {
-			waitSpan.SetAttributes(attribute.Bool(telemetry.AttrReused, true))
-			telemetry.End(waitSpan, nil)
+			waitSpan.SetAttrs(telemetry.Bool(telemetry.AttrReused, true))
+			waitSpan.End(nil)
 			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
 		}
 
 		select {
 		case <-ctx.Done():
-			telemetry.End(waitSpan, ctx.Err())
+			waitSpan.End(ctx.Err())
 			return ctx.Err()
 		case <-time.After(lockPollInterval):
 		}
@@ -341,46 +341,57 @@ func runBuildLocked(
 			logger.Infof("artifact already built by a sibling job, reusing: artifact_id=%s path=%s", existing.ArtifactID, existing.Ext4Path)
 			// The reused ext4 already contains the CA baked at build time; report
 			// the fingerprint we resolved so CubeMaster records it consistently.
-			trace.SpanFromContext(ctx).SetAttributes(attribute.Bool(telemetry.AttrReused, true))
+			telemetry.SetAttrs(ctx, telemetry.Bool(telemetry.AttrReused, true))
 			return reportExistingArtifact(ctx, jobID, existing, fingerprint, source, reporter, caPEM, caFingerprint, s3CfgEnabled, s3Client, logger)
 		}
 	}
 
 	// Step 7: Build ext4 (export rootfs, bake envd + CA, mkfs)
 	reportPhase(templatecenter.JobPhaseBuildingExt4, 40)
+	if pullProgress != nil {
+		ctx = buildstep.WithReporter(ctx, pullProgress.onBuildStep)
+		defer pullProgress.clearLive()
+	}
 	var caBakeResult cube_egress_ca.Result
 	var resolvedUser *templatecenter.ResolvedTemplateUser
 	willUpload := s3CfgEnabled && s3Client != nil
-	opts := image.BuildOptions{ArtifactID: artifactID, SkipSHA256: willUpload}
-	opts.PostRootfsExport = func(ctx context.Context, rootfsDir string) error {
-		// Resolve --user against the image's own /etc/passwd before anything
-		// is baked in. Requests without a user skip this entirely.
-		user, err := templatecenter.ResolveTemplateUserFromRootfs(rootfsDir, req)
-		if err != nil {
-			// Only failures caused by the image content are permanent. Host
-			// I/O errors keep the phase-1 fallback reachable.
-			if templatecenter.IsTemplateUserImageError(err) {
-				return fmt.Errorf("%w: resolve template user: %w", image.ErrPostExportPermanent, err)
+	heldPaths, heldDirs := postExportHeldPaths(req, envdPayload, caPEM)
+	opts := image.BuildOptions{
+		ArtifactID: artifactID,
+		SkipSHA256: willUpload,
+		HeldPaths:  heldPaths,
+		HeldDirs:   heldDirs,
+	}
+	if len(heldPaths) > 0 || len(heldDirs) > 0 {
+		opts.PostRootfsExport = func(ctx context.Context, rootfsDir string) error {
+			// Resolve --user against the image's own /etc/passwd before anything
+			// is baked in. Requests without a user skip this entirely.
+			user, err := templatecenter.ResolveTemplateUserFromRootfs(rootfsDir, req)
+			if err != nil {
+				// Only failures caused by the image content are permanent. Host
+				// I/O errors keep the phase-1 fallback reachable.
+				if templatecenter.IsTemplateUserImageError(err) {
+					return fmt.Errorf("%w: resolve template user: %w", image.ErrPostExportPermanent, err)
+				}
+				return fmt.Errorf("resolve template user: %w", err)
 			}
-			return fmt.Errorf("resolve template user: %w", err)
-		}
-		if user != nil {
-			if !user.InPasswd {
-				logger.Warnf("template user uid %d has no /etc/passwd entry in the image; running with gid %d and HOME=/", user.UID, user.GID)
+			if user != nil {
+				if !user.InPasswd {
+					logger.Warnf("template user uid %d has no /etc/passwd entry in the image; running with gid %d and HOME=/", user.UID, user.GID)
+				}
+				logger.Infof("template user resolved: uid=%d gid=%d", user.UID, user.GID)
 			}
-			logger.Infof("template user resolved: uid=%d gid=%d", user.UID, user.GID)
-		}
-		resolvedUser = user
-		if _, err := templatecenter.InjectEnvdPayloadIntoRootfs(ctx, rootfsDir, envdPayload); err != nil {
+			resolvedUser = user
+			if _, err := templatecenter.InjectEnvdPayloadIntoRootfs(ctx, rootfsDir, envdPayload); err != nil {
+				return err
+			}
+			caBakeResult, err = ApplyCubeEgressCAToRootfs(ctx, rootfsDir, caPEM, caFingerprint)
 			return err
 		}
-		if envdPayload != nil {
-			envdPayload.ReleaseData()
-		}
-		caBakeResult, err = ApplyCubeEgressCAToRootfs(ctx, rootfsDir, caPEM, caFingerprint)
-		return err
 	}
 	result, err := image.BuildExt4(ctx, source, opts)
+	// BuildExt4 may run PostRootfsExport again when it falls back to another build path.
+	envdPayload.ReleaseData()
 	if !pullProgressFlushed {
 		// Dockerless / native modes stream pull progress during BuildExt4, so
 		// flush only once all pull callbacks can no longer fire.
@@ -393,13 +404,12 @@ func runBuildLocked(
 		// Remove the half-written store dir so a failed build does not leak
 		// disk. BuildExt4 cleans up on its own error paths, but a partially
 		// created dir (or a PostRootfsExport failure) can survive.
-		cleanupCtx, cleanupSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactCleanup,
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrJobID, jobID),
-				attribute.String(telemetry.AttrArtifactID, artifactID),
-			))
+		cleanupCtx, endCleanup := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateArtifactCleanup,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Str(telemetry.AttrArtifactID, artifactID),
+		)
 		cleanupErr := cleanupArtifactResidue(cleanupCtx, artifactID)
-		telemetry.End(cleanupSpan, cleanupErr)
+		endCleanup(cleanupErr)
 		if cleanupErr != nil {
 			logger.Warnf("cleanup artifact residue after failed build: %v", cleanupErr)
 		}
@@ -418,14 +428,13 @@ func runBuildLocked(
 	artifactURL := ""
 	uploaded := false
 	if willUpload {
-		publishCtx, publishSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactPublish,
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrJobID, jobID),
-				attribute.String(telemetry.AttrArtifactID, artifactID),
-				attribute.String(telemetry.AttrStorageBackend, s3Client.BackendName()),
-			))
+		publishCtx, endPublish := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateArtifactPublish,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Str(telemetry.AttrArtifactID, artifactID),
+			telemetry.Str(telemetry.AttrStorageBackend, s3Client.BackendName()),
+		)
 		url, err := uploadBuiltArtifact(publishCtx, s3Client, artifactID, &result, logger)
-		telemetry.End(publishSpan, err)
+		endPublish(err)
 		if err != nil {
 			logger.Errorf("%v", err)
 			reportFailed(templatecenter.JobPhaseBuildingExt4, err.Error())
@@ -442,6 +451,7 @@ func runBuildLocked(
 	// Step 9: Report BUILT. CubeMaster persists the payload into result_json
 	// and resumes the job: finalize rootfs_artifacts, distribute to Cubelet
 	// nodes, register template_definitions.
+	pullProgress.clearLive()
 	if err := reportArtifactBuilt(ctx, jobID, &result, artifactID, fingerprint, source, reporter, caBakeResult, artifactURL, uploaded, s3Client, "", resolvedUser, logger); err != nil {
 		return err
 	}
@@ -484,11 +494,17 @@ func reportExistingArtifact(
 		}
 	}
 	artifactURL := artifactPresignedURL(ctx, s3CfgEnabled, s3Client, existing.ArtifactID, logger)
+	// Reuse the build-time metadata (including the verified CA bundle path),
+	// not a fresh registry config which knows nothing about the baked rootfs.
+	reusedSource := *source
+	if existing.ImageConfigJSON != "" {
+		reusedSource.ConfigJSON = existing.ImageConfigJSON
+	}
 	return reportArtifactBuilt(ctx, jobID, &image.BuildResult{
 		Ext4Path:  existing.Ext4Path,
 		SHA256:    existing.Ext4SHA256,
 		SizeBytes: existing.Ext4SizeBytes,
-	}, existing.ArtifactID, fingerprint, source, reporter, cube_egress_ca.Result{
+	}, existing.ArtifactID, fingerprint, &reusedSource, reporter, cube_egress_ca.Result{
 		Baked:       len(caPEM) > 0,
 		Fingerprint: caFingerprint,
 	}, artifactURL, inStore, s3Client, objectKey, nil, logger)
@@ -524,6 +540,10 @@ func reportArtifactBuilt(
 	// keeps the data plane identical to local mode: Cubelet pulls the ext4
 	// from CubeMaster, not from TC. distributeRootfsArtifact rejects an
 	// empty value, so it must be reported.
+	configJSON, err := imageConfigWithCABundle(source.ConfigJSON, caResult.BundlePath)
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
 		"status":                         templatecenter.JobStatusBuilt,
 		"phase":                          templatecenter.JobPhaseReady,
@@ -535,9 +555,9 @@ func reportArtifactBuilt(
 		"ext4_path":                      result.Ext4Path,
 		"ext4_sha256":                    result.SHA256,
 		"ext4_size_bytes":                result.SizeBytes,
-		"image_config_json":              source.ConfigJSON,
+		"image_config_json":              configJSON,
 		"master_node_ip":                 source.MasterNodeIP,
-		"cube_egress_ca_baked":           caResult.Baked,
+		"cube_egress_ca_baked":           caResult.Baked || caResult.BundlePath != "",
 		"cube_egress_ca_fingerprint":     caResult.Fingerprint,
 		"cube_egress_ca_targets_written": caResult.TargetsWritten,
 	}
@@ -560,13 +580,12 @@ func reportArtifactBuilt(
 			payload["artifact_url"] = blobstore.ObjectLocator("s3", objectKey)
 		}
 	}
-	callbackCtx, callbackSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateArtifactCallback,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrArtifactID, artifactID),
-		))
-	err := reporter.Report(callbackCtx, jobID, payload)
-	telemetry.End(callbackSpan, err)
+	callbackCtx, endCallback := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateArtifactCallback,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrArtifactID, artifactID),
+	)
+	err = reporter.Report(callbackCtx, jobID, payload)
+	endCallback(err)
 	if err != nil {
 		logger.Errorf("report BUILT status fail: %v", err)
 		return fmt.Errorf("report BUILT status: %w", err)
@@ -711,7 +730,7 @@ func uploadBuiltArtifact(
 	if result.SHA256 == "" {
 		logger.Warnf("artifact %s upload to %s store returned no sha256; hashing local copy",
 			artifactID, store.BackendName())
-		localSum, _, hashErr := image.ComputeFileSHA256(result.Ext4Path)
+		localSum, _, hashErr := image.ComputeFileSHA256(ctx, result.Ext4Path)
 		if hashErr != nil {
 			return "", fmt.Errorf("compute fallback sha256 for artifact %s: %w", artifactID, hashErr)
 		}
@@ -866,4 +885,27 @@ func artifactDataExists(artifact *models.RootfsArtifact, statS3 func() (bool, er
 		return fmt.Sprintf("ext4 file %s missing: %v", artifact.Ext4Path, err), false
 	}
 	return fmt.Sprintf("ext4: %s, %d bytes", artifact.Ext4Path, artifact.Ext4SizeBytes), true
+}
+
+// postExportHeldPaths returns the rootfs-relative files and directories read
+// or mutated by PostRootfsExport for this request. Every path the hook reads
+// or writes must be listed here; TestPostExportHeldPathsCoversHookTargets only
+// covers writes, so keep reads in mind when editing the hook.
+func postExportHeldPaths(req *types.CreateTemplateFromImageReq, envdPayload *templatecenter.EnvdInjectionPayload, caPEM []byte) (paths, dirs []string) {
+	if req != nil && req.ContainerOverrides != nil {
+		if sc := req.ContainerOverrides.SecurityContext; sc != nil && (sc.RunAsUser != nil || sc.RunAsUsername != "") {
+			paths = append(paths, "etc/passwd")
+		}
+	}
+	if envdPayload != nil {
+		paths = append(paths, strings.TrimPrefix(constants.CubeEnvdInImagePath, "/"))
+	}
+	if len(caPEM) > 0 {
+		paths = append(paths, cube_egress_ca.BundleFiles()...)
+		dirs = cube_egress_ca.AnchorDirs()
+		for _, d := range dirs {
+			paths = append(paths, path.Join(d, cube_egress_ca.AnchorFileName))
+		}
+	}
+	return paths, dirs
 }

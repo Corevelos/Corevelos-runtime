@@ -1,12 +1,13 @@
 # CubeSandbox Kubernetes/TKE Helm Chart
 
-This chart delivers CubeSandbox on Kubernetes/TKE as chart-managed resources.
+This chart delivers CubeSandbox on Kubernetes/TKE as chart-managed resources. See [Lifecycle prerequisites](#lifecycle-prerequisites) before upgrading from releases with `cube-lifecycle-manager`.
 
 Current compute-plane shape (per compute node):
 
 - **`cube-node` (Big Pod)**: one operator-managed StatefulSet per compute node. Pod networking is the default; `pause-resume` also supports host networking. Existing DaemonSet releases must drain before migrating.
 - **`cube-node-installer`**: per-node StatefulSet that stages shim / kernel / guest into the host toolbox tree.
 - **`cube-node-bootstrap`**: per-node StatefulSet that runs `wait-pvm-host` + `cube-node-init`, then writes `node-prep-ready`.
+- **`cube-cubestor`**: per-node StatefulSet (enabled by default).
 - **`cube-juicefs` and `node-otelcol`**: optional per-node StatefulSets. `component-otelcol` stays a DaemonSet.
 - **`cube-node-pvm`**: per-node StatefulSet scheduled only via `placement.pvm` (`allow-pvm-bootstrap`); installs PVM host kernel and writes fingerprint `pvm-host-ready`. Non-PVM compute nodes never pull this image.
 
@@ -36,15 +37,41 @@ Official docs (source of truth; do not keep a parallel copy under this chart):
 
 Observability is disabled by default. Add
 `--set observability.enabled=true` to the normal Helm install or upgrade to
-deploy the compute-node Collector, Prometheus, Loki, and Grafana. Loki is the
-default and recommended log backend; set
+deploy the compute-node Collector (`node-otelcol`), `component-otelcol`
+DaemonSet, Prometheus, and Grafana (metrics are on by default). Log collection
+and the bundled log backend remain opt-in: add
+`--set observability.logs.enabled=true` to also deploy Loki (default) or set
 `observability.logs.backend=elasticsearch` to use Elasticsearch instead.
+**Upgrading from earlier releases:** `observability.logs.enabled` now defaults
+to `false`; existing releases that use bundled Loki/Elasticsearch or log
+collection must pass `--set observability.logs.enabled=true` when upgrading.
+Leaving it at `false` removes the Loki/Elasticsearch Deployment and Collector
+log pipelines, and PVCs created by earlier chart versions do not yet carry
+`helm.sh/resource-policy: keep` (only newly rendered PVCs do), so annotate
+existing PVCs or upgrade once with `observability.logs.enabled=true` before
+turning logs off.
 
-The compute-node Collector reads Cubelet sandbox CPU/memory/count metrics and
-sandbox `stdout`/`stderr` logs. `observability.logs.components.enabled=true`
-adds a separate Collector DaemonSet for allowlisted component containers, mounting
-`/var/log/pods` read-only. Collector and backend Pods carry readiness/liveness
-probes. The chart also generates a random Grafana admin password in a
+The compute-node Collector reads Cubelet sandbox CPU/memory/count metrics,
+Cubelet `/v1/metrics`, host metrics (`hostmetrics`), OTel Collector self-metrics,
+and (when `observability.logs.enabled=true`) sandbox `stdout`/`stderr` logs. The
+`component-otelcol` DaemonSet runs on control-plane nodes
+(`placement.controlPlane`) and scrapes component `/metrics` from
+`observability.metrics.components.targets` (on by default: CubeMaster `:8089`,
+CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps `:3010`, plus CubeProxy
+when `cubeProxy.metrics` is enabled on a non-loopback listen). `node-otelcol`
+also scrapes CubeEgress (`127.0.0.1:9091` when `cubeNode.hostNetwork=true`, or
+the same-node `cube-node` Pod's dedicated `egress-metrics` port `:19091` bound
+to `status.podIP` when `cubeNode.hostNetwork=false`) and, when Cubestor is
+enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
+`observability.logs.components.enabled=true` adds component logs:
+`component-otelcol` tails allowlisted control-plane containers under
+`/var/log/pods`, and `node-otelcol` tails the
+Cubelet container and node-side component log files (`cubelet`, `cube-egress`,
+`cubestord`, `CubeShim`, `CubeVmm`, `cubecow`, `rcow`, `template`), all mounted
+read-only. Control-plane components emit business logs to `stdout`/`stderr` by
+default (`controlPlane.logs.console.enabled=true`; set to `false` to restore
+local file logging). Collector
+and backend Pods carry readiness/liveness probes. The chart also generates a random Grafana admin password in a
 release-scoped Secret unless `observability.backend.grafana.existingSecret` is
 set. See `observability` in [values.yaml](values.yaml) for endpoints,
 credentials, persistence, and retention settings. Backend and Collector details
@@ -69,7 +96,6 @@ See the [Architecture](https://cubesandbox.com/guide/kubernetes/architecture) gu
 | `cube-ops` | Ops/admin backend (JWT) + WebUI SDK proxy to CubeMaster. |
 | `cubemastercli` | Operational CLI for exec-based ops. |
 | `cube-proxy` | Data-plane proxy (control-plane placement when enabled). |
-| `cube-lifecycle-manager` | Sandbox auto-pause / auto-resume; discovered via Service DNS and Redis. |
 | `cube-egress` / `cube-egress-net` | Transparent outbound proxy + host TPROXY helper (Big Pod sidecars). |
 | `cube-webui` | WebUI static assets and OpenResty. |
 | `cube-observability` | Grafana OSS image plus CubeSandbox dashboards; build with `deploy/kubernetes/images/build-cube-images.sh cube-observability` and set `observability.backend.grafana.image`. |
@@ -151,10 +177,12 @@ kubectl label node <compute-node>   cube.tencent.com/cube-node=true   --overwrit
 
 kubectl taint node <compute-node>   cube.tencent.com/compute=true:NoSchedule   --overwrite
 
-# Only on nodes that should install the PVM host kernel:
-kubectl label node <pvm-compute-node>   cube.tencent.com/allow-pvm-bootstrap=true   --overwrite
-# The Helm preflight Hook writes pvm-not-ready=true:NoSchedule on
-# fingerprint-unready pvm nodes. For intentional kernel/bootArgs mutate,
+# Nodes that should install the PVM host kernel (apply both labels together):
+kubectl label node <pvm-compute-node> \
+  cube.tencent.com/cube-node=true \
+  cube.tencent.com/allow-pvm-bootstrap=true \
+  --overwrite
+# For intentional PVM host kernel/bootArgs upgrades,
 # see https://cubesandbox.com/guide/kubernetes/upgrade (value=maintenance).
 ```
 
@@ -176,7 +204,7 @@ can set it to `false`.
 - runtime tools are available through `/usr/local/bin/containerd-shim-cube-rs`, `/usr/local/bin/cube-runtime`, `/usr/local/bin/cubecli`, and `/usr/local/bin/cubevsmapdump`;
 - `cubeNode.network.autoDetectEthName=true` detects the primary NIC of the Big Pod and sets Cubelet `eth_name`.
 - To use the node IP, set `cubeNode.hostNetwork: true` with `pause-resume`. Switching an existing release requires [draining and retiring the old workloads](../../../docs/guide/kubernetes/upgrade.md#switching-the-big-pod-network-mode).
-- `hostPaths.devShm` (default `/dev/shm`) is mounted at cubelet's `/dev/shm`. That host per-boot tmpfs holds network recovery state (`/dev/shm/cubelet/network-runtime/state`), CubeVS policy snapshots, and ivshmem segments. It survives Pod recreation and is cleared on node reboot. Do not point it at `/dev/shm/cube-s3lvol`. The first upgrade that adds this mount recreates the Big Pod while the previous state is still in the old container's private tmpfs — drain before that upgrade.
+- `hostPaths.devShm` (default `/dev/shm`) is mounted at cubelet's `/dev/shm`. That host per-boot tmpfs holds network recovery state (`/dev/shm/cubelet/network-runtime/state`), CubeVS policy snapshots, and ivshmem segments. It survives Pod recreation and is cleared on node reboot. The first upgrade that adds this mount recreates the Big Pod while the previous state is still in the old container's private tmpfs — drain before that upgrade.
 - `cubeNode.network.cidr` patches Cubelet cubevs/sandbox CIDR (default `172.16.0.0/18`, chosen to avoid common cluster Service CIDR `192.168.0.0/16` while keeping a /18 pool). A Helm `pre-install`/`pre-upgrade` Hook fails fast when this range overlaps the cluster Service CIDR or existing ClusterIPs; set `cubeNode.network.cidrSkipConflictCheck=true` only if you accept that risk. On a cluster whose Service CIDR is `172.16.0.0/16` (e.g. TKE) layer the provider preset, such as `values-tke.yaml`.
 - `cubeNode.network.mtu` patches Cubelet `mvm_mtu`, the MTU the sandbox tap is created with and, via `VIRTIO_NET_F_MTU`, the MTU the guest configures. It must not exceed the MTU of the interface the traffic leaves through — the CNI interface, which encapsulates below 1500 (Flannel VXLAN is 1450; Calico's documented IPIP default is 1480). A guest on a 1500 tap emits frames the CNI drops, and it cannot recover on its own, because inbound ICMP fragmentation-needed is not forwarded into it, so connections stall rather than fail. The default `auto` lowers `mvm_mtu` to the detected NIC's MTU and never raises it, so it is a no-op wherever the CNI interface is already >= the packaged value; set an integer in `1280`..`65535` to pin it, or `0` to keep the packaged Cubelet `config.toml` value.
 - `cubeNode.hostNetworkChangeAck` is only for one-time migration from drained legacy DaemonSets, not ordinary StatefulSet upgrades.
@@ -201,10 +229,12 @@ To **turn off PVM on one node**: remove the `allow-pvm-bootstrap` label. Bootstr
 
 `bootstrap.pvmHostKernel.enabled` (default `true`) installs/configures the **host** PVM kernel on labeled nodes (`cube-node-pvm`) and may reboot. Boot args default to `nopti pti=off` (`kvm_pvm` does not support host KPTI). `cube-node-init` fail-fast checks match one-click (memory, glibc, cgroup v2 cpu, cubecow, KVM, XFS, PVM consistency): it fails if `kvm_pvm` is loaded but PVM is off for that node, or if PVM is on but the host has not booted a PVM kernel.
 
+Host kernel dev packages (`kernel-devel`, `kernel-headers`) are not installed by default. CubeSandbox does not need them; set `bootstrap.pvmHostKernel.package.installDevPackages=true` only when building out-of-tree host modules.
+
 ## Build and push images
 
 ```bash
-PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.8.0 ./deploy/kubernetes/images/build-cube-images.sh
+PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.9.1 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 
 Cube-owned images default to `imagePullPolicy: IfNotPresent`. To pick up a
@@ -300,6 +330,8 @@ To use an existing S3-compatible store, set `minio.enabled=false` and
 | Dynamic S3 `cred_ref` files | `volumeS3.credentialsExistingSecret: <secret with <cred_ref>.conf keys>` (mounted read-only at `/etc/cube/s3-credentials` on CubeMaster and Cubelet) |
 | No S3 backend | `minio.enabled: false` and leave `volumeS3.endpoint` empty |
 
+> When `minio.enabled: false`, also configure `cubeCubestor.storage.bucket` (with credentials) or set `cubeCubestor.enabled: false`.
+
 The Python SDK reads volume content (`Volume.read_file`, `list`, `get_info`)
 straight from the store with URLs the plugin presigns for its endpoint. Chart
 MinIO's endpoint is a cluster-internal name, so SDK clients outside the
@@ -323,6 +355,38 @@ volumeS3:
 
 When `minio.rootPassword` is set, it must be at least 8 characters (MinIO
 requirement).
+
+## JuiceFS volume plugin
+
+Disabled by default. Before enabling it, format a JuiceFS file system (see
+[`examples/volume/juicefs/README.md`](../../../examples/volume/juicefs/README.md))
+and create a Secret holding the metadata engine password under key
+`meta-password`:
+
+```bash
+kubectl -n cube-system create secret generic cube-volume-juicefs-meta \
+  --from-literal=meta-password='<metadata-engine-password>'
+```
+
+Then enable it in Helm values (do not embed the password in `metaURL`):
+
+```yaml
+volumeJuicefs:
+  enabled: true
+  metaURL: "redis://metadata.example.com:6379/0"
+  metaPasswordSecretName: cube-volume-juicefs-meta
+  cacheSizeMB: 102400    # optional: local node read cache in MiB
+  mountOpts: ""          # optional: extra `juicefs mount` flags, e.g. "--writeback"
+  controller:
+    replicas: 2
+    networkPolicy:
+      enabled: true      # restrict controller ingress to CubeMaster and CubeOps Pods
+```
+
+Notes:
+- Updating `volumeJuicefs` values rolls the JuiceFS controller and compute-node Pods automatically. If you rotate the password Secret, restart those Pods manually for the new password to take effect.
+- The controller runs unprivileged without FUSE; `cube-master` requires no extra privileges.
+- `controller.networkPolicy` takes effect only on clusters whose CNI enforces `NetworkPolicy`.
 
 ## Private-CA registry trust (trustedCACerts)
 
@@ -398,7 +462,7 @@ Set `persistence.storageClassName` (or a component-level
 `premium-rwo` on GKE, `managed-csi` on AKS, `local-path`, or `cube-cbs-wffc`
 via `values-tke.yaml`) if you need to pin PVCs. Empty falls back to the
 cluster's default StorageClass, which works out of the box for most
-self-hosted / EKS / GKE / AKS clusters. Use `hostPath` only for
+self-hosted / EKS / GKE / AKS clusters. For persistent data, use `hostPath` only for
 single-node throwaway environments; multi-control-node deployments must
 use PVCs or external MySQL / Redis / S3. `existingClaim` overrides both
 `storageClassName` and `hostPath`. Warehouse blobs live in S3 (chart MinIO
@@ -414,6 +478,73 @@ bind to).
 Built-in MySQL and Redis use StatefulSet `volumeClaimTemplates` by default.
 For a release named `cube`, the generated claims are owned by the StatefulSet
 Pod, such as `mysql-data-cube-mysql-0` and `redis-data-cube-redis-0`.
+
+### Template build callback token
+
+CubeTemplateCenter authenticates build-status callbacks to CubeMaster with
+`CUBE_TEMPLATE_CALLBACK_TOKEN`. By default both Deployments read
+`cube-template-callback-token` from the release Secret. Helm reuses that token
+when `lookup` can read it. Offline renders such as `helm template` generate a
+fresh token each time. Applying a changed Secret and restarting only one
+consumer can leave the two processes using different tokens.
+
+For GitOps or CI pipelines that render manifests offline, provision a separate
+Secret in the release namespace with a non-empty token, then set these values.
+
+```yaml
+controlPlane:
+  templateCallback:
+    existingSecret: cube-template-callback
+    existingSecretKey: token  # optional, defaults to token
+```
+
+Both Deployments reference this key directly via `secretKeyRef`. The chart
+omits the callback key from the release Secret and never reads or writes the
+external token. Remove any `CUBE_TEMPLATE_CALLBACK_TOKEN` overrides from
+`global.env`, `controlPlane.master.env` and `controlPlane.templateCenter.env`.
+If using an external CubeMaster, configure it with the same token.
+
+To migrate, first copy the verified active token into the new Secret and
+confirm the key is available before upgrading. Drain in-flight builds before
+restarting CubeTemplateCenter. For later rotations, coordinate a restart of
+both Deployments while builds are paused. Running containers keep the value
+they read at startup.
+
+### TemplateCenter build scratch on a local SSD
+
+TemplateCenter uses a 50 GiB generic ephemeral PVC per Pod by default.
+If your StorageClass uses network storage and the nodes have dedicated SSDs,
+you can put rootfs unpacking and ext4 creation on local disk while keeping
+the durable artifacts in S3. With the default S3 settings, use this override:
+
+```yaml
+controlPlane:
+  templateCenter:
+    scratch:
+      enabled: true
+      hostPath: /mnt/ssd/template-builds
+```
+
+Choose a dedicated, trusted path on the SSD. Use a clean absolute path
+other than `/`. The volume uses `DirectoryOrCreate`, so kubelet creates the
+base directory if it is missing. Verify that the SSD is mounted on every
+eligible node before scheduling TemplateCenter. Otherwise, kubelet may
+create the directory on the node's root filesystem and builds can fill it.
+
+Each Pod mounts its own `<hostPath>/<pod-uid>` subdirectory, including during
+rolling updates. The chart reserves `CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID`
+for this purpose. Monitor free space and inodes across concurrent builds.
+The PVC settings `size`, `accessModes` and `storageClassName` do not apply.
+Host directories survive Pod deletion and uninstall. Remove abandoned
+directories only after confirming their Pods have terminated.
+
+With `controlPlane.master.persistence.enabled=false`, scratch covers
+`/data/CubeMaster/storage` and its default work directory `.work`. With master
+persistence enabled, the artifact mount stays in place and scratch mounts
+separately at `/var/tmp/cube-templatecenter-scratch`. Explicit work directory
+overrides still take precedence. Leave `hostPath` empty for the ephemeral PVC.
+Setting `scratch.enabled=false` ignores `hostPath` and uses the master storage
+settings (an `emptyDir` when master persistence is disabled).
 
 ### Tencent Cloud TKE preset
 
@@ -519,22 +650,13 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
 
 The default TLS mode is `selfSigned`, matching the one-click mkcert-style test experience. Production environments should provide a real TLS certificate for CubeProxy. External clients reach `cubeProxy.domain` / `*.domain` through the chart Ingress (SSL passthrough; TLS still terminates in CubeProxy). The image reuses `CubeProxy/Dockerfile`; the chart does not override nginx with a Kubernetes-only configuration.
 
-`cube-proxy` depends on chart-managed `cube-lifecycle-manager` for sandbox auto-pause / auto-resume. The chart wires nginx `$cube_sidecar_addr` to the lifecycle-manager Service, opens the proxy admin listener for in-cluster discovery, and registers each proxy replica in Redis. Do not deploy a separate cube-proxy-sidecar.
+### Lifecycle prerequisites
 
-The lifecycle manager runs two warm replicas by default. Both replicas consume
-lifecycle events and serve resume callbacks, while a Redis lease elects the
-single replica allowed to run idle sweep/kill and stale-proxy pruning. The
-lease uses single-key Redis transactions and requires no Kubernetes RBAC.
-Production deployments should pair this with Sentinel, external native Redis
-Cluster (`redis.clusterNodes`, DB 0), or managed HA Redis. See the
-[Cluster configuration and migration guide](../../../docs/guide/redis-cluster.md);
-the chart's built-in single-replica Redis remains a shared failure point.
-Because Redis replication is asynchronous, a Redis failover does not provide
-strict fencing for an already in-flight leader operation. The new leader
-catches up the event stream, waits one CubeProxy HTTP timeout to drain in-flight
-writes, then catches up again before running singleton work. Per-sandbox state
-locks (SET NX with TTL) and local lease deadlines provide the fencing boundary
-for singleton actions.
+CubeProxy sends cold-route wake requests to CubeMaster over the internal network (`CUBE_IDLE_MASTER_ADDR`), and Cubelet reports idle candidates over the same internal network like `/internal/v1/sandbox-status:batch`. Use matching API, Master, Proxy and Cubelet images and a trusted internal Master `host:port` without a scheme. Protect the endpoint and its transport from untrusted workloads. `cubeProxy.adminToken` is used by Master to invalidate Proxy route caches; by default the chart generates and persists it.
+
+**Upgrading from an earlier release:** stop new lifecycle actions, drain accepted work, and reconcile sandbox policies and bindings. Suspend any automation that would recreate the old executor. Remove its Deployment with foreground propagation and wait until its ReplicaSets and Pods are gone. Scaling to zero alone is not sufficient. For example, inspect `kubectl -n cube-system get deploy,rs,pods -l app.kubernetes.io/instance=cube,app.kubernetes.io/component=lifecycle-manager` (substitute your release and namespace). A live Helm upgrade checks for all three kinds and refuses to proceed while any match; it does not delete them. The Helm user needs permission to list these resources in the release namespace. Offline `helm template` cannot inspect a cluster; use `helm upgrade --dry-run=server` for a live preflight. Do not roll back to an image that starts another executor.
+
+Node-local idle detection tracks mapped TCP ingress on each compute node (same-node and cross-node Proxy requests, direct mapped ports, and hairpin traffic). Same-node requests to unmapped ports can still be forwarded but do not renew the timer; probes to mapped ports do renew it. No special Proxy packet mark is required.
 
 ### Production TLS Secret
 
@@ -688,7 +810,7 @@ Without an Ingress / cloud LB, set `cubeProxy.service.type` / `controlPlane.api.
 
 CubeProxy uses Redis routing metadata to reach the compute owner at its Big Pod IP and allocated port. The chart patches the nginx listeners to `cubeProxy.ports.*.containerPort` (default `80` / `443`).
 
-CubeProxy admin is at Pod IP:`adminPort` (default `8082`) for CLM; helm test uses the Service admin port. Probes send the admin token header.
+CubeMaster sends route-cache invalidations to the registered Pod IP:`adminPort` (default `8082`); helm test uses the Service admin port. Probes send the admin token header.
 
 CubeProxy reads sandbox routing metadata from Redis in nginx Lua. Because nginx
 does not automatically inherit Kubernetes DNS resolution for Lua cosocket
@@ -697,9 +819,7 @@ connections, the chart renders an nginx `resolver` into
 discovers resolver addresses from the Pod `/etc/resolv.conf`, which resolves the
 chart-managed `cube-redis.<namespace>.svc.cluster.local` Service name and
 third-party Redis DNS names. Override only when the cluster requires explicit
-DNS servers. Keep `cubeProxy.resolver.valid` well below
-`lifecycleManager.heartbeatTTL` (defaults `5s` / `15s`) so a redis restart
-does not look like a dead proxy.
+DNS servers. The default `cubeProxy.resolver.valid: 5s` lets the proxy discover a changed Redis address after a restart.
 
 ```yaml
 cubeProxy:
@@ -773,13 +893,13 @@ cubeOps:
       key: cnb-token
 ```
 
-These render as `CUBE_OPS_WAREHOUSE_GITHUB_REPOS`, `CUBE_OPS_WAREHOUSE_CNB_REPOS`, `CUBE_OPS_WAREHOUSE_GITHUB_TOKEN`, and `CUBE_OPS_WAREHOUSE_CNB_TOKEN`. Object storage is `cubeOps.s3` (bucket `cube-ops`; endpoint and inline AK/SK fall back to `volumeS3` then chart MinIO). `cubeOps.replicas` may be greater than 1; the default strategy is RollingUpdate with `maxUnavailable: 0`.
+These render as `CUBE_OPS_WAREHOUSE_GITHUB_REPOS`, `CUBE_OPS_WAREHOUSE_CNB_REPOS`, `CUBE_OPS_WAREHOUSE_GITHUB_TOKEN`, and `CUBE_OPS_WAREHOUSE_CNB_TOKEN`. Object storage is `cubeOps.s3` (bucket `cube-ops`; endpoint and inline AK/SK fall back to `volumeS3` then chart MinIO). `cubeOps.replicas` may be greater than 1; the default strategy is RollingUpdate with `maxUnavailable: 0`. `cubeOps.defaultPausedReleaseRatio` sets `CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` for fresh-install cluster bootstrap: empty (default) resolves to `"1"` when `cubeCubestor.enabled` or `cubeJuiceFS.enabled` is true and `"0"` otherwise; existing clusters upgraded from older releases keep `0` unless changed via `cubeopscli cluster quota-defaults set`.
 
 Chart MinIO is a single StatefulSet. For warehouse HA, set `cubeOps.s3.endpoint` (and `nodeEndpoint` for compute nodes outside cluster DNS) to external S3/COS. Credentials are always injected via `secretKeyRef` (`s3-access-key-id` / `s3-secret-access-key`). `cubeOps.s3.existingSecret` must use those keys; it cannot reuse `volumeS3.existingSecret` (`volume-s3.conf`). Sharing a store can reuse the endpoint and inline AK/SK only.
 
 When no cubeOps.s3 / volumeS3 / MinIO endpoint is set, Helm still renders; CubeOps starts and returns `501 warehouse_disabled` on warehouse routes. Helm fails when an endpoint is set without CubeOps credentials.
 
-Template artifacts and the CubeOps warehouse default to S3. For disk/PVC instead, set `controlPlane.artifactStore.backend: fs` and `cubeOps.store.backend: fs` (see `values.yaml`). S3 volumes and CubeS3lvol still need a real S3 API.
+Template artifacts and the CubeOps warehouse default to S3. For disk/PVC instead, set `controlPlane.artifactStore.backend: fs` and `cubeOps.store.backend: fs` (see `values.yaml`). S3 volumes still need a real S3 API.
 
 CubeAPI serves external E2B-compatible SDK clients.
 
@@ -798,10 +918,12 @@ The script collects Pods, DaemonSets, Deployments, StatefulSets, Services, Endpo
 
 ## Tracing (optional)
 
-Off by default; the chart never installs a receiver. To export sandbox-lifecycle
-spans, add `OTEL_EXPORTER_OTLP_ENDPOINT` to the trace-emitting components'
-existing per-component `env` arrays. Full instructions — values paths, per-service
-names, the CubeShim env inheritance, and how to disable — are in
+Off by default. Set `observability.enabled=true` and
+`observability.traces.enabled=true` to export sandbox-lifecycle spans through the
+Collectors to an in-cluster Tempo (or `observability.traces.otlpEndpoint`), with a
+`cubesandbox-traces` Grafana dashboard. Existing per-component
+`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or
+`cubeProxy.tracing.endpoint` values keep exporting directly. See
 [Helm Install · Tracing configuration](https://cubesandbox.com/guide/kubernetes/install#_8-4-tracing-configuration).
 
 Chinese: [Helm 安装 · 链路追踪配置](https://cubesandbox.com/zh/guide/kubernetes/install#_8-4-链路追踪配置).
@@ -814,7 +936,7 @@ durations, see [Distributed Tracing](https://cubesandbox.com/guide/tracing) /
 
 CubeEgress always runs inside the Cube Node Big Pod:
 
-- `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`);
+- `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`). In Pod-network mode (`cubeNode.hostNetwork=false`), it also opens a dedicated read-only `/metrics` listener on `status.podIP:19091` (`cubeEgress.metricsPort` / `CUBE_EGRESS_METRICS_LISTEN`) for `node-otelcol` Pod discovery while `:9091` remains loopback-only;
 - `cube-egress-net` waits for the `cube-dev` interface, applies the upstream `CubeEgress/scripts/cube-egress-iptables-init.sh` rules, periodically reapplies them, and removes them on Pod termination;
 - CubeMaster and CubeAPI both mount the same CA Secret at `/etc/cube/ca` so template CA bake and AgentHub/OpenClaw CA injection use the same trust root.
 
@@ -838,47 +960,14 @@ cubeEgress:
 
 Do not rotate the CubeEgress CA casually: templates baked with the old CA and sandboxes trusting the old CA must be considered during rotation.
 
-## CubeS3lvol
+<details>
+<summary>Upgrading from v0.9.x with the removed CubeS3lvol backend</summary>
 
-> **DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):**
-> `cubeS3lvol` (`backend=s3`) is deprecated. For cross-node snapshots and
-> pause/resume, use the JuiceFS backend (`cubeJuiceFS.enabled=true`,
-> `backend=jfs`). S3 Volume plugins (`volumeS3`) and S3-backed template artifact
-> storage (`controlPlane.artifactStore.s3Backed`) are unaffected.
+`CubeS3lvol` (`cubeS3lvol.enabled=true`, `backend=s3`) was removed in v1.0.0; use `cubeCubestor.enabled=true` (`backend=cubestor`) or `cubeJuiceFS.enabled=true` (`backend=jfs`) for cross-node workloads instead.
 
-`cubeS3lvol.enabled=false` by default, same as one-click. Enabling it injects a `cube-s3lvol` sidecar into the Cube Node Big Pod and **recreates that Pod** — budget about 2 CPU, 23 GiB RAM, and a 512 GiB sparse WAL per compute node (x86_64 needs AVX2).
+If `helm upgrade` stops because `cube-s3lvol` sidecars or its Secret are still present, drain or delete existing `s3` sandboxes and snapshots (there is no in-place `s3` data migration), then re-run with `--set migration.s3lvolRemovalAck=true`. This flag also sets `CUBE_CONFIRM_S3LVOL_REMOVAL=1` on CubeMaster so it can start with the confirmed historical `s3` database records.
 
-When enabled, the sidecar:
-
-- runs in its own `cube-s3lvol` image next to cubelet;
-- shares a Unix socket (`/var/run/s3lvol/s3lvol.sock`) with cubelet over an in-memory emptyDir, and writes cubelet's `[cow.s3] enable = true` + `socket_path` (a socket path alone does not opt in);
-- keeps WAL and logs on the existing `data-cubelet` / `data-log` hostPaths and
-  mounts the fixed host path `/dev/shm/cube-s3lvol` at `/dev/shm`,
-  so a Pod recreate on the same node can replay acknowledged writes that have
-  not reached S3;
-- reads S3 config from a chart Secret mounted at `/etc/s3lvol/s3.cfg`; an `existingSecret` must contain that key in s3lvol format (not `volume-s3.conf`);
-- reuses chart MinIO or `volumeS3` endpoint and credentials by default. The bucket is `cube-s3lvol` and must not be the volume plugin's `cube-volumes` (Helm fails on a shared bucket);
-- identifies the node by hashing the full Kubernetes node name (`spec.nodeName`) to `rcow-<8hex>`, so a Pod recreate is not a new machine and IP / dotted node names stay unique. `cubeS3lvol.lvsName` pins the same name on every node — do not set it when more than one node runs the sidecar;
-- uses the last two allowed CPUs by default; set `cubeS3lvol.cpuMask` when cores are isolated.
-- reserves 1024 whole-object RAM-cache slots (1 GiB at the default chunk size)
-  per lvstore; set `cubeS3lvol.cacheHotBufs: 0` for disk-only caching.
-- uses the host's memory-backed `/dev/shm` for the default 4 GiB write-back
-  ring. The sidecar refuses to start if that mount is not tmpfs or lacks room.
-  The host path survives Pod recreation but is cleared by a node reboot; writes
-  that have not reached S3 can therefore still be lost on node reboot.
-
-```yaml
-cubeS3lvol:
-  enabled: true
-  cacheHotBufs: 1024
-  # Optional: explicit S3 (otherwise chart MinIO or volumeS3 is reused).
-  # s3:
-  #   existingSecret: my-s3lvol-cfg   # key must be s3.cfg
-  #   endpoint: https://s3.example.com
-  #   accessKeyId: ...
-  #   secretAccessKey: ...
-  #   bucket: cube-s3lvol
-```
+</details>
 
 ## Render and lint
 
@@ -994,27 +1083,56 @@ current Operator. See [stalled rollout recovery](https://cubesandbox.com/guide/k
 
 Clean those items using the platform runbook for the target environment.
 
-### Operator-managed network allowlist
+### Platform global egress policy and node allowlist
 
-`cubeNode.operatorAllowOut` is an administrator-owned list of IPv4 CIDRs.
-It defaults to `[]`, preserving existing sandbox policy behavior. For example:
+Manage `common.global_egress_policy` only in `Cubelet/dynamicconf/conf.yaml`
+on each compute node. Helm does not set the denylist. Upgrades and Pod
+recreation on the same toolbox hostPath preserve the entire policy, including
+`common.dns_learn_server_ip_check_enabled`. A new node uses packaged defaults
+(`dns_learn_server_ip_check_enabled: true`). An upgraded file that lacks the
+DNS-learn key is staged as `false`. A new node or a file without the policy
+block uses the packaged default: enforcement off with 14 prefilled IPv4 CIDRs.
+An omitted, `null` or empty `deny_out` in an existing policy stays empty.
+DNS-learn semantics are in [network policy](../../../docs/guide/network-policy.md#platform-global-egress-policy).
+
+Cubelet hot-reloads `common.global_egress_policy` and `common.dns_learn_server_ip_check_enabled`. Before setting `deny_enabled: true`, check
+that `deny_out` excludes required DNS and shared services: `global_deny_out`
+takes precedence over sandbox grants and CubeEgress L7. If enforcement is
+required on new nodes, verify `sudo cubevsmapdump --map global_deny_out`
+before allowing scheduling.
+
+Keep DNS and operator grants in `runtime-values.yaml` on each upgrade.
+Use `operatorAllowOut: []` to clear grants. Helm validates both lists.
+
+仅在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改 `common.global_egress_policy`，Helm 不下发黑名单。升级和 Pod 重建时，复用原节点的 toolbox hostPath 即可完整保留策略，含 `common.dns_learn_server_ip_check_enabled`。新节点使用打包默认值（DNS 学习校验为 `true`）；升级时旧文件缺少该键则写入 `false`。新节点或旧文件缺少整个策略块时使用打包默认值（关闭，预填 14 条 IPv4 网段）。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不会补入默认网段。DNS 学习语义见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)。
+
+Cubelet 自动热加载 `common.global_egress_policy` 与 `common.dns_learn_server_ip_check_enabled`。`global_deny_out` 优先于沙箱放行和 CubeEgress L7，将 `deny_enabled` 设为 `true` 前请排除必需的 DNS 和共享服务。新节点如需启用黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对。每次升级仍需在 `runtime-values.yaml` 中保留 DNS 和运维放行配置，使用 `operatorAllowOut: []` 清空放行列表。Helm 校验这两项配置。
 
 ```yaml
 cubeNode:
+  dns:
+    sandbox:
+      followNodeDns: false
+      nameservers:
+        - "10.96.0.10"
   operatorAllowOut:
-    - 10.204.0.10/32 # replace with your managed resolver address
+    - "10.200.0.0/24"
+    - "10.0.0.123:123:udp"
+    - "10.0.0.80:443:tcp"
 ```
 
-The chart writes `common.operator_allow_out` through
-`CUBE_SANDBOX_OPERATOR_ALLOW_OUT`. Restart Cubelet after changing the list.
-Every CubeVS policy installation (create, update, and recovery) layers this
-list onto the sandbox-authored allow_out. Sandbox callers cannot change the
-operator list; replacing or clearing their policy does not remove platform grants.
-Platform grants are not persisted as caller policy, so removing a grant and
-restarting Cubelet does not resurrect it from sandbox state.
+`cubeNode.operatorAllowOut` is supported on both fresh installs and upgrades.
+Use one IPv4 CIDR (all ports), `IP:port:tcp`, `IP:port:udp`, or `IP:icmp` per item
+(up to 512 entries). Entries are merged into each sandbox's `allow_out_v3` map
+at runtime (not persisted into caller policy), preserving CubeEgress L7 precedence
+and never overriding `global_deny_out`. Cubelet reads this list on startup.
+Restarting Cubelet alone leaves existing grants unchanged until the sandbox
+policy is updated or reinstalled.
 
-This is a general network allowance, independent of guest DNS configuration.
-It admits all ports to the selected CIDRs; it is not a DNS-port-only exception.
-No resolver or Kubernetes Service CIDR is automatically included. Configure
-only the exact resolver /32 when that is the access required. Existing CubeVS
-allow/deny precedence and domain/L7 resolver admission remain unchanged.
+See [global egress policy](../../../docs/guide/network-policy.md#platform-global-egress-policy)
+and [upgrade compatibility](../../../docs/guide/network-policy.md#upgrade-compatibility)
+for details.
+
+`cubeNode.operatorAllowOut` 在全新安装与升级时均可配置，写入计算节点的 `common.operator_allow_out` 并合入每个沙箱的 `allow_out_v3`（不持久化到用户策略，保留 CubeEgress L7 优先级，且不会绕过 `global_deny_out`）。每项支持 IPv4 CIDR（全部端口）、`IP:端口:tcp`、`IP:端口:udp` 或 `IP:icmp`，上限 512 条。Cubelet 启动时读取该列表。仅重启 Cubelet 不会改写存量沙箱的放行项，直到其网络策略更新或重新安装才使用新列表。
+
+更多说明见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)与[升级兼容性](../../../docs/zh/guide/network-policy.md#升级兼容性)。

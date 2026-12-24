@@ -6,18 +6,15 @@ Cubestor is a cross-node storage backend built for sandboxes. Its layered design
 - **Shared baseline tier (`share`)**: provides cross-node sharing of templates and snapshots through JuiceFS, backed by remote shared storage.
   > Cubestor supports many kinds of storage backends, including filesystems, object storage, and block storage. C ABI `.so` plugins or gRPC let you plug in other filesystems as well as non-filesystem shared storage.
 
-::: warning Preview
-The Cubestor cross-node storage solution is in preview. Configuration options, deployment scripts, and plugin interfaces may still change in later releases. The built-in Redis and MinIO on the control node are only suitable for quick trials; switch to high-availability metadata engines and object storage in production.
-:::
-
 **Note** that if you plan to use Cubestor, read the [configuration](#configuration) section carefully after installation so you can tune the storage settings for your hardware.
 
-> - For the design, see [Cubestor cross-node storage architecture](/architecture/cubestor-storage).
+> - For performance benchmarks, see [Cubestor Multi-Node Performance Benchmark](https://cubesandbox.com/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark).
+> - For the design, see [Cubestor cross-node storage architecture](../../architecture/cubestor-storage.md).
 
 ## Prerequisites
 
 - Kernel requirements:
-  - the `nvme` module or the `nbd` module is required;
+  - the `nvme-tcp`, `nbd`, or `ublk_drv` kernel module is required (depending on the chosen frontend);
   - every node's kernel must support FUSE.
 - Network requirements: every node must be able to reach the same metadata engine and storage service.
 
@@ -33,9 +30,15 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/check.sh dep
 
 ## One-click installation
 
-The one-click installer does not enable Cubestor by default. You must enable it manually.
+Fresh one-click installs enable Cubestor automatically. Once installation finishes, you can jump straight to [Node check and verification](#node-check-and-verification) and use `--backend cubestor` (to disable it, set `ONE_CLICK_ENABLE_CUBESTOR=0` in `.env` before installing).
 
-**Configure the control node first, then operate on the compute nodes.**
+Upgrades from v0.8 keep Cubestor off; to enable it, run on the control node first, then on each compute node:
+
+```bash
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
+```
+
+> Fresh installs and `enable.sh` handle initialization and mounting automatically. Follow the manual steps below only when setting up by hand or switching to an external metadata engine / object store (control node first, then compute nodes).
 
 You can edit the one-click package's `.env` before installation, or edit the global configuration file after installation:
 
@@ -137,6 +140,8 @@ cubemastercli tpl create-from-image \
 
 **The control node and all compute nodes must be configured with the same `CUBE_CUBESTOR_META_URL` and `CUBE_CUBESTOR_META_PASSWORD`.**
 
+> Cubestor's JuiceFS client and the standalone JuiceFS backend are independent clients. If their metadata and data are kept separate, do not use the same metadata URL for `CUBE_CUBESTOR_META_URL` and `CUBE_JFS_META_URL`. Use separate metadata databases (or Redis DB indexes) and object-store buckets or prefixes.
+
 ```bash
 CUBE_CUBESTOR_META_URL="mysql://user:@(10.0.0.20:3306)/cubestor"
 CUBE_CUBESTOR_META_PASSWORD="<password>"
@@ -166,15 +171,110 @@ Then run `init.sh` (control node only) and `mount.sh` (all nodes) following [Ini
 
 ## Kubernetes deployment
 
-TODO
+Follow [Kubernetes Helm install](../kubernetes/install.md) to prepare your cluster and `runtime-values.yaml`.
+
+### Default setup and toggle
+
+New deployments enable Cubestor by default, creating a dedicated metadata Redis, a one-time format Job, and `cube-cubestor` on each compute node. To turn it off, set in `runtime-values.yaml`:
+
+```yaml
+cubeCubestor:
+  enabled: false
+```
+
+> When upgrading a cluster that had Cubestor off, keep `cubeCubestor.enabled: false` in `runtime-values.yaml`; to enable it on an existing cluster, see [Kubernetes upgrade · Changing independent storage enablement or configuration](../kubernetes/upgrade.md#changing-independent-storage-enablement-or-configuration).
+
+### Verifying the deployment
+
+1. Confirm the format Job, metadata Redis, and per-node `cube-cubestor` / `cube-node` workloads are ready:
+
+```bash
+kubectl get job,statefulset,pod -n cube-system \
+  -l 'app.kubernetes.io/component in (cube-cubestor-format,cube-cubestor-redis,cube-cubestor,cube-node)'
+```
+
+2. Verify the JuiceFS shared mount and `cubestord` connectivity from `cube-node`:
+
+```bash
+kubectl exec -n cube-system <cube-node-pod> -c cubelet -- \
+  sh -ec 'findmnt -T /data/cubelet/storage/cubestor/share && cubestorcli -c /etc/cubestor/cubestor.conf devices'
+```
+
+`findmnt` must report `fuse.juicefs`. Then create a template with `--backend cubestor`:
+
+```bash
+kubectl exec -n cube-system deploy/cube-cubemastercli -- sh -lc '
+  cubemastercli --address "$CUBEMASTERCLI_ADDRESS" --port "$CUBEMASTERCLI_PORT" \
+    tpl create-from-image \
+    --image cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest \
+    --writable-layer-size 1G \
+    --expose-port 49999 \
+    --expose-port 49983 \
+    --probe 49999 \
+    --backend cubestor
+'
+```
+
+### Replacing the metadata engine / object store (Kubernetes)
+
+By default the chart creates a dedicated `cube-cubestor-redis` StatefulSet and uses the `cubestor` bucket in chart-managed MinIO (suitable for evaluation). In production, switch either or both to external highly available services.
+
+#### External object store
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-object \
+  --from-literal=access-key='<access-key>' \
+  --from-literal=secret-key='<secret-key>'
+```
+
+```yaml
+cubeCubestor:
+  enabled: true
+  storage:
+    type: s3
+    bucket: https://<bucket>-<appid>.cos.<region>.myqcloud.com/cubestor
+    existingSecret: cube-cubestor-object
+```
+
+#### External metadata engine
+
+```bash
+kubectl -n cube-system create secret generic cube-cubestor-meta \
+  --from-literal=meta-password='<meta-password>'
+```
+
+```yaml
+cubeCubestor:
+  enabled: true
+  metadata:
+    url: redis://redis.example.com:6379/0 # setting url skips the built-in Redis
+    existingSecret: cube-cubestor-meta
+    secretRevision: initial               # bump after rotating the Secret to roll cube-cubestor
+```
+
+> Cubestor's JuiceFS client and the standalone `cubeJuiceFS` client are independent. If their metadata and data are kept separate, do not give them the same `metadata.url`: use separate metadata databases (or Redis DB indexes), object-store buckets or prefixes, and host paths. They must not share the same JuiceFS volume.
+
+### Production notes & troubleshooting
+
+- **Local disk quota**: `cubeCubestor.localQuota` defaults to `"1024G"` and requires `/data/cubelet` to be mounted with XFS `prjquota` (skipped with a warning if absent; set `"0"` to disable).
+- **Open-file limit**: `cubestord` and the JuiceFS client in the same Pod inherit the container runtime's `RLIMIT_NOFILE`. On dense nodes set the containerd/kubelet default nofile to at least `524288`, or opening many overlays will fail with `EMFILE`.
+- **Frontend & port**: Keep the default `cubeCubestor.frontend.type: nvme` in production, or choose `ublk` (Linux `ublk_drv` + `io_uring` with `USER_RECOVERY`; note `ublk` grants `cubestord` `privileged`/`SYS_ADMIN`/host `/dev` access). `nbd` does not reconnect across restarts.
+- **Memory-device idle cache TTL**: `cubeCubestor.daemon.memoryDeviceIdleTTL` defaults to `60` seconds (`0` also uses `60`) and controls how long Cubelet keeps an idle Cubestor memory block device and its read-only fd pinned after the last sandbox releases it. Raise it when the same hot snapshot is restored intermittently with gaps longer than 60s and node resources are ample to improve page-cache reuse and reduce repeated attaches (see [Other configuration parameters](#other-configuration-parameters)).
+- **Built-in Redis password**: Changing `cubeCubestor.metadata.password` rolls the dedicated Redis immediately; do it in a maintenance window after draining compute nodes.
+- **Format Job fails on initial install**: Fix metadata or object-store credentials, delete the failed Job, and re-run `helm upgrade`:
+  ```bash
+  kubectl -n cube-system delete job -l app.kubernetes.io/component=cube-cubestor-format
+  ```
+- **`prepare-cubestor` fails on kernel module or XFS check**: Ensure compute nodes have the `nvme-tcp` (or `nbd` / `ublk_drv`) kernel module and `hostPaths.dataCubelet` (default `/data/cubelet`) is backed by XFS.
+
+For additional tuning options (reclaim watermarks, sync throttling, log directory), see the `cubeCubestor` section in the chart's `values.yaml`.
 
 ## Configuration
 
-All Cubestor settings live in `/usr/local/services/cubetoolbox/.one-click.env`; restart the `cubestor` and `cubelet` services to apply changes:
+The concepts below (directory layout, reclaim watermarks, sync throttling, and frontend choice) apply to both one-click and Kubernetes deployments:
 
-```bash
-sudo systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet
-```
+- **one-click**: edit `CUBE_CUBESTOR_*` in `/usr/local/services/cubetoolbox/.one-click.env` and run `sudo systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet`.
+- **Kubernetes**: set the matching keys under `cubeCubestor.*` in `runtime-values.yaml` and apply with `helm upgrade`.
 
 There are many `CUBE_CUBESTOR_*` parameters, but most of them need no change. Focus on the following key settings.
 
@@ -233,48 +333,60 @@ By default the `local` directory quota is 1024G. Once its free space drops below
 
 | Variable | Default | Description |
 |---|---|---|
-| `CUBE_CUBESTOR_FRONTEND` | `nvme` | Frontend type for the local tier; `nvme` or `nbd` |
+| `CUBE_CUBESTOR_FRONTEND` | `nvme` | Frontend type for the local tier; `nvme`, `nbd`, or `ublk` |
 | `CUBE_CUBESTOR_NBDS_MAX` | `1000` | Maximum number of `/dev/nbdN` devices in NBD mode (applied when the `nbd` kernel module is first loaded) |
+| `CUBE_CUBESTOR_UBLK_PORT` | `10810` | Loopback TCP control port used in `ublk` mode |
+| `CUBE_CUBESTOR_UBLKS_MAX` | `10240` | Maximum number of `/dev/ublkbN` devices in `ublk` mode (applied when the `ublk_drv` kernel module is first loaded) |
 | `CUBE_CUBESTOR_SYNC_IOPS` / `CUBE_CUBESTOR_SYNC_BANDWIDTH` | unlimited | Caps IOPS and bandwidth when uploading templates and snapshots (e.g. `200M`) |
 | `CUBE_CUBESTOR_MAX_OPEN_FILES` | unset (inherits `524288`) | fd soft limit for `cubestord` and its JuiceFS child processes; can be raised to the kernel limit |
 | `CUBE_CUBESTOR_COMMAND_TIMEOUT_MS` | `30000` (30s) | Timeout for Cubelet's `cubestorcli` calls (metadata commands) |
 | `CUBE_CUBESTOR_SYNC_TIMEOUT_MS` | `300000` (5min) | Timeout for uploading data to the shared tier |
+| `CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL` | `60` (60s) | Idle retention time in seconds for an unreferenced Cubestor memory snapshot device (`0` uses `60`) |
 
-> Cubestor provides two frontend modes: `nvme` and `nbd`. `nvme` is the default and recommended mode because it supports automatic reconnection after a `cubestord` crash and has no device count limit.
+> About `CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL` (`cubeCubestor.daemon.memoryDeviceIdleTTL` in Kubernetes):
 >
-> NBD mode requires configuring `CUBE_CUBESTOR_NBDS_MAX` to cap the number of `/dev/nbdN` devices.
+> - **What it does**: Cubestor memory snapshots are attached as block devices during sandbox restore and rollback. After the last sandbox releases a memory volume, Cubelet keeps a read-only fd pinned so closing the last handle does not immediately discard the device page cache. Once the volume stays idle for this TTL, Cubelet closes the fd and detaches the device so `cubestord` can reclaim its local file.
+> - **When to raise it**: When restores or rollbacks of the same hot template/snapshot frequently have idle gaps longer than 60 seconds (such as periodic jobs or bursty agent sessions) and node resources are ample, raise this value (for example `300`–`1800`) to improve reuse of resident page-cache pages and avoid repeated attaches and cold reads (note that the kernel may still reclaim cached pages under host memory pressure). A longer TTL delays local file reclamation and keeps file descriptors and block device slots occupied longer; keep the default or lower it when a node serves many templates, local disk space is tight, or NBD device slots are constrained, and monitor restore latency, local disk headroom, open file descriptors, and available device slots when tuning.
+
+> Cubestor provides three frontend modes, `nvme`, `nbd`, and `ublk`.
+>
+> - `nvme` (default) reconnects automatically when `cubestord` restarts after a crash.
+> - `ublk` also reconnects automatically when `cubestord` restarts after a crash. It requires Linux 6.6 or later with `ublk` and `io_uring` enabled and offers the best performance.
+> - `nbd` requires a limit on the number of devices per node and does not reconnect automatically after a crash.
 
 ## Node changes
 
 ### Adding a node
 
-1. Install and join the new Cube compute node through the normal flow.
-2. Set `ONE_CLICK_ENABLE_CUBESTOR=1` in the new node's `.one-click.env`.
-3. If you changed metadata or backend storage settings, sync the same `CUBE_CUBESTOR_*` parameters used by the cluster.
-4. Run the following on the new node:
+Newly installed compute nodes enable and mount Cubestor automatically. Before running `install-compute.sh`, copy `CUBE_CUBESTOR_META_PASSWORD` from the control node's `.one-click.env` (plus any external `CUBE_CUBESTOR_*` settings) into the new node's `.env`.
+
+If Cubestor was disabled on the node, run the enable script on that node (**do not run `init.sh` again**):
 
 ```bash
-sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh
+sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
-
-> New nodes only need `mount.sh`. **Do not run `init.sh` again.**
 
 ### Upgrading Cubestor
 
 Running `./install.sh --mode=upgrade` (or `./install-compute.sh --mode=upgrade`) upgrades `cubestorcli`, regenerates `cubestor.conf`, and restarts `cube-sandbox-cubestor.service` with the updated `cubestord` container image when Cubestor is enabled.
 
 - **NVMe frontend (`nvme`, default)**: safe for online upgrades. The Linux `nvme-tcp` driver automatically reconnects active block devices after `cubestord` restarts, so running sandboxes do not need to be evacuated.
-- **NBD frontend (`nbd`)**: restarting `cubestord` drops active NBD connections and disrupts live sandboxes. Always [isolate the node](/guide/node-operations) and drain/evacuate all running sandboxes before upgrading.
+- **ublk frontend (`ublk`)**: supports online recovery via Linux ublk `USER_RECOVERY`. Active `/dev/ublkbN` devices quiesce while `cubestord` restarts and resume I/O automatically once the new daemon takes over.
+- **NBD frontend (`nbd`)**: restarting `cubestord` drops active NBD connections and disrupts live sandboxes. Always [isolate the node](../node-operations.md) and drain/evacuate all running sandboxes before upgrading.
 
 ### Disabling / removing a node
 
-First [isolate the node](/guide/node-operations) and drain all Cubestor sandboxes on it, then run on the node being decommissioned:
+First [isolate the node](../node-operations.md) and drain all Cubestor sandboxes on it, then run on the node being decommissioned:
 
 ```bash
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/mount.sh unmount
 ```
 
 This turns off Cubelet's Cubestor switch, restarts Cubelet, and stops `cube-sandbox-cubestor.service`. It **does not delete existing data** in the local or shared tier. After confirming the node is drained, run `cubeopscli node delete <node-id>` on the control node.
+
+### Node failure & evacuation
+
+When a compute node goes down, restartable Cubestor sandboxes can be evacuated and cold-booted onto healthy peers through the control plane. See [Handle a down node](../node-operations.md#handle-a-down-node).
 
 ## Troubleshooting
 
@@ -292,7 +404,7 @@ docker logs cube-sandbox-cubestor-redis
 
 Common causes:
 
-- **`modprobe nvme-tcp` / `modprobe nbd` fails**: the host kernel lacks the `nvme-tcp` or `nbd` module.
+- **`modprobe nvme-tcp` / `modprobe nbd` / `modprobe ublk_drv` fails**: the host kernel lacks the required frontend kernel module.
 - **`Cubestor requires JuiceFS writeback disabled`**: `CUBE_CUBESTOR_MOUNT_OPTS` accidentally enables `--writeback`; it must stay `--writeback=false`.
 - **JuiceFS mount fails**: check `/dev/fuse`, the Docker service state, and whether `CUBE_CUBESTOR_META_URL` / `CUBE_CUBESTOR_META_PASSWORD` / object store credentials match on every node.
 - **`... is not a JuiceFS mount`**: `CUBE_CUBESTOR_SHARE_DIR` exists but is occupied or the mount point was shadowed; run `mount.sh unmount` and retry.

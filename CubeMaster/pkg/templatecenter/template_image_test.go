@@ -29,6 +29,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -64,18 +65,18 @@ func TestNormalizeTemplateImageRequestDefaults(t *testing.T) {
 	}
 }
 
-func TestNormalizeTemplateImageRequestBackendS3(t *testing.T) {
+func TestNormalizeTemplateImageRequestBackendJFS(t *testing.T) {
 	req, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
 		SourceImageRef:    "docker.io/library/nginx:latest",
 		WritableLayerSize: "20Gi",
-		Backend:           "S3",
+		Backend:           "JFS",
 	})
 	if err != nil {
 		t.Fatalf("normalizeTemplateImageRequest failed: %v", err)
 	}
-	if req.Backend != "s3" {
-		t.Fatalf("Backend=%q, want s3", req.Backend)
+	if req.Backend != "jfs" {
+		t.Fatalf("Backend=%q, want jfs", req.Backend)
 	}
 }
 
@@ -88,6 +89,23 @@ func TestNormalizeTemplateImageRequestRejectsUnknownBackend(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected unsupported backend error")
+	}
+}
+
+func TestNormalizeTemplateImageRequestRejectsRemovedS3Backend(t *testing.T) {
+	_, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-1"},
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		WritableLayerSize: "20Gi",
+		Backend:           "s3",
+	})
+	if err == nil {
+		t.Fatal("backend=s3 must be rejected")
+	}
+	for _, want := range []string{"removed in v1.0.0", "cubestor", "jfs", "xfs"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
+		}
 	}
 }
 
@@ -422,7 +440,7 @@ func TestBuildTemplateSpecFingerprintUsesDigest(t *testing.T) {
 	}
 }
 
-func TestBuildTemplateSpecFingerprintUsesExposedPorts(t *testing.T) {
+func TestBuildTemplateSpecFingerprintIgnoresExposedPorts(t *testing.T) {
 	reqA := &types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
 		SourceImageRef:    "docker.io/library/nginx:latest",
@@ -441,8 +459,8 @@ func TestBuildTemplateSpecFingerprintUsesExposedPorts(t *testing.T) {
 		NetworkType:       reqA.NetworkType,
 		ExposedPorts:      []int32{8080, 9000},
 	}
-	if gotA, gotB := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqB, "repo@sha256:aaa"); gotA == gotB {
-		t.Fatalf("fingerprint should change when exposed ports change")
+	if gotA, gotB := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqB, "repo@sha256:aaa"); gotA != gotB {
+		t.Fatalf("exposed ports are per template and must not change the fingerprint")
 	}
 }
 
@@ -503,8 +521,8 @@ func TestTemplateLifecycleCommandsReachStoredCreateRequest(t *testing.T) {
 		PreStop:   []string{"/bin/flush"},
 	}
 	withHooks := buildTemplateSpecFingerprint(req, "sha256:image")
-	if withoutHooks == withHooks {
-		t.Fatal("artifact requests with different lifecycle commands must not share a fingerprint")
+	if withoutHooks != withHooks {
+		t.Fatal("lifecycle commands are applied per template and must not split the artifact")
 	}
 	generated, err := generateTemplateCreateRequest(context.Background(), req, &models.RootfsArtifact{}, DockerImageConfig{}, "")
 	if err != nil {
@@ -521,67 +539,6 @@ func TestTemplateLifecycleCommandsReachStoredCreateRequest(t *testing.T) {
 	}
 }
 
-func TestBuildTemplateSpecFingerprintUsesDNSConfig(t *testing.T) {
-	reqA := &types.CreateTemplateFromImageReq{
-		Request:           &types.Request{RequestID: "req-1"},
-		SourceImageRef:    "docker.io/library/nginx:latest",
-		TemplateID:        "template-1",
-		WritableLayerSize: "20Gi",
-		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
-		NetworkType:       cubeboxv1.NetworkType_tap.String(),
-		ContainerOverrides: &types.ContainerOverrides{
-			DnsConfig: &types.DNSConfig{Servers: []string{"8.8.8.8"}},
-		},
-	}
-	reqB := &types.CreateTemplateFromImageReq{
-		Request:           reqA.Request,
-		SourceImageRef:    reqA.SourceImageRef,
-		TemplateID:        reqA.TemplateID,
-		WritableLayerSize: reqA.WritableLayerSize,
-		InstanceType:      reqA.InstanceType,
-		NetworkType:       reqA.NetworkType,
-		ContainerOverrides: &types.ContainerOverrides{
-			DnsConfig: &types.DNSConfig{Servers: []string{"1.1.1.1"}},
-		},
-	}
-	reqC := &types.CreateTemplateFromImageReq{
-		Request:            reqA.Request,
-		SourceImageRef:     reqA.SourceImageRef,
-		TemplateID:         reqA.TemplateID,
-		WritableLayerSize:  reqA.WritableLayerSize,
-		InstanceType:       reqA.InstanceType,
-		NetworkType:        reqA.NetworkType,
-		ContainerOverrides: &types.ContainerOverrides{},
-	}
-	if gotA, gotB := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqB, "repo@sha256:aaa"); gotA == gotB {
-		t.Fatalf("fingerprint should change when DNS config changes")
-	}
-	if gotA, gotC := buildTemplateSpecFingerprint(reqA, "repo@sha256:aaa"), buildTemplateSpecFingerprint(reqC, "repo@sha256:aaa"); gotA == gotC {
-		t.Fatalf("fingerprint should change when DNS config is removed")
-	}
-}
-
-func TestBuildTemplateSpecFingerprintEmptyCAMatchesLegacy(t *testing.T) {
-	// Critical invariant: an environment with no CubeEgress configured
-	// must produce the SAME fingerprint as before the CA feature
-	// existed. Otherwise every dev/test deployment would rebuild every
-	// artifact on first run after upgrade, even though no CA was ever
-	// involved. The "" CA fingerprint omitempty's out of the JSON.
-	req := &types.CreateTemplateFromImageReq{
-		Request:           &types.Request{RequestID: "req-1"},
-		SourceImageRef:    "docker.io/library/nginx:latest",
-		TemplateID:        "template-1",
-		WritableLayerSize: "20Gi",
-		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
-		NetworkType:       cubeboxv1.NetworkType_tap.String(),
-	}
-	legacy := buildTemplateSpecFingerprint(req, "repo@sha256:aaa")
-	withEmptyCA := buildTemplateSpecFingerprintWithCA(req, "repo@sha256:aaa", "")
-	if legacy != withEmptyCA {
-		t.Fatalf("empty CA fingerprint must yield the legacy spec fingerprint:\n legacy=%s\n withEmptyCA=%s", legacy, withEmptyCA)
-	}
-}
-
 func TestBuildTemplateSpecFingerprintWithCAChangesOnRotation(t *testing.T) {
 	req := &types.CreateTemplateFromImageReq{
 		Request:           &types.Request{RequestID: "req-1"},
@@ -591,8 +548,12 @@ func TestBuildTemplateSpecFingerprintWithCAChangesOnRotation(t *testing.T) {
 		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
 		NetworkType:       cubeboxv1.NetworkType_tap.String(),
 	}
+	noCA := buildTemplateSpecFingerprintWithCA(req, "repo@sha256:aaa", "")
 	a := buildTemplateSpecFingerprintWithCA(req, "repo@sha256:aaa", "fp-old")
 	b := buildTemplateSpecFingerprintWithCA(req, "repo@sha256:aaa", "fp-new")
+	if noCA == a {
+		t.Fatal("baking a CA must yield a different spec fingerprint than omitting it")
+	}
 	if a == b {
 		t.Fatal("CA fingerprint rotation must yield a different spec fingerprint, otherwise the artifact reuse cache would serve stale CAs")
 	}
@@ -1029,6 +990,47 @@ func TestGenerateTemplateCreateRequestAppliesDNSConfigOverride(t *testing.T) {
 	want := []string{"8.8.8.8", "1.1.1.1"}
 	if !reflect.DeepEqual(got.Containers[0].DnsConfig.Servers, want) {
 		t.Fatalf("DnsConfig.Servers=%v, want %v", got.Containers[0].DnsConfig.Servers, want)
+	}
+}
+
+func TestGenerateTemplateCreateRequestAppliesHostAliases(t *testing.T) {
+	req := &types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-1"},
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		TemplateID:        "template-1",
+		WritableLayerSize: "20Gi",
+		InstanceType:      cubeboxv1.InstanceType_cubebox.String(),
+		NetworkType:       cubeboxv1.NetworkType_tap.String(),
+		ContainerOverrides: &types.ContainerOverrides{
+			HostAliases: []*types.HostAlias{{
+				Ip:        " 10.0.0.8 ",
+				Hostnames: []string{" registry.internal ", "registry.internal", "git.internal"},
+			}},
+		},
+	}
+	// Host aliases are validated and normalized at submission, before the
+	// build job exists; the generated request only copies the result.
+	normalized, err := normalizeTemplateImageRequest(req)
+	if err != nil {
+		t.Fatalf("normalizeTemplateImageRequest failed: %v", err)
+	}
+	artifact := &models.RootfsArtifact{
+		ArtifactID:              "artifact-1",
+		TemplateSpecFingerprint: "fingerprint-1",
+		Ext4SHA256:              "sha256-1",
+		Ext4SizeBytes:           1024,
+		DownloadToken:           "token-1",
+	}
+	got, err := generateTemplateCreateRequest(context.Background(), normalized, artifact, DockerImageConfig{}, "http://master.example")
+	if err != nil {
+		t.Fatalf("generateTemplateCreateRequest failed: %v", err)
+	}
+	want := []*types.HostAlias{{
+		Ip:        "10.0.0.8",
+		Hostnames: []string{"registry.internal", "git.internal"},
+	}}
+	if !reflect.DeepEqual(got.Containers[0].HostAliases, want) {
+		t.Fatalf("HostAliases=%+v, want %+v", got.Containers[0].HostAliases, want)
 	}
 }
 
@@ -1682,6 +1684,126 @@ func TestNormalizeRedoTemplateImageRequest(t *testing.T) {
 	if !got.FailedOnly {
 		t.Fatal("expected failed_only to be preserved")
 	}
+
+	allNodes, err := normalizeRedoTemplateImageRequest(&types.RedoTemplateFromImageReq{
+		Request:    &types.Request{RequestID: "req-2"},
+		TemplateID: "tpl-1",
+		AllNodes:   true,
+	})
+	if err != nil {
+		t.Fatalf("normalizeRedoTemplateImageRequest(all_nodes) failed: %v", err)
+	}
+	if !allNodes.AllNodes {
+		t.Fatal("expected all_nodes to be preserved")
+	}
+	if _, err := normalizeRedoTemplateImageRequest(&types.RedoTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-3"},
+		TemplateID:        "tpl-1",
+		DistributionScope: []string{"node-a"},
+		AllNodes:          true,
+	}); err == nil {
+		t.Fatal("expected error when combining all_nodes with distribution_scope")
+	}
+	if _, err := normalizeRedoTemplateImageRequest(&types.RedoTemplateFromImageReq{
+		Request:    &types.Request{RequestID: "req-4"},
+		TemplateID: "tpl-1",
+		FailedOnly: true,
+		AllNodes:   true,
+	}); err == nil {
+		t.Fatal("expected error when combining all_nodes with failed_only")
+	}
+}
+
+func TestBuildRedoSubmissionPlanAllNodesClearsPersistedScope(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	if err := db.AutoMigrate(&models.TemplateReplica{}); err != nil {
+		t.Fatalf("migrate replicas: %v", err)
+	}
+
+	createReqRaw, err := marshalTemplateImageJobRequest(&types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-create"},
+		TemplateID:        "tpl-all-nodes",
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		WritableLayerSize: "4Gi",
+		InstanceType:      "cubebox",
+		DistributionScope: []string{"node-a"},
+	})
+	if err != nil {
+		t.Fatalf("marshal create request: %v", err)
+	}
+	if err := db.Create(&models.TemplateImageJob{
+		JobID:          "job-create-1",
+		TemplateID:     "tpl-all-nodes",
+		Operation:      JobOperationCreate,
+		AttemptNo:      1,
+		Status:         JobStatusReady,
+		Phase:          JobPhaseReady,
+		ArtifactID:     "art-1",
+		SourceImageRef: "docker.io/library/nginx:latest",
+		InstanceType:   "cubebox",
+		RequestJSON:    createReqRaw,
+	}).Error; err != nil {
+		t.Fatalf("insert create job: %v", err)
+	}
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{
+			{InsID: "node-a", IP: "10.0.0.1", Healthy: true},
+			{InsID: "node-b", IP: "10.0.0.2", Healthy: true},
+		}
+	})
+	patches.ApplyFunc(redoJobRecordNeedsFullRebuild, func(context.Context, *models.TemplateImageJob) bool {
+		return false
+	})
+
+	def := &models.TemplateDefinition{
+		TemplateID:     "tpl-all-nodes",
+		InstanceType:   "cubebox",
+		StorageBackend: constants.SnapshotBackendXFS,
+		Status:         StatusReady,
+	}
+
+	// Default redo (AllNodes=false) preserves concrete targetScope in RequestJSON.
+	defaultPlan, err := buildRedoSubmissionPlan(context.Background(), db, def, "job-redo-default", &types.RedoTemplateFromImageReq{
+		Request:    &types.Request{RequestID: "req-redo-1"},
+		TemplateID: "tpl-all-nodes",
+	})
+	if err != nil {
+		t.Fatalf("buildRedoSubmissionPlan(default) failed: %v", err)
+	}
+	defaultSnap, err := unmarshalTemplateImageJobRequest(defaultPlan.redoJob.RequestJSON)
+	if err != nil {
+		t.Fatalf("unmarshal default redo snapshot: %v", err)
+	}
+	if !reflect.DeepEqual(defaultSnap.DistributionScope, []string{"node-a", "node-b"}) {
+		t.Fatalf("default redo RequestJSON.DistributionScope = %v, want [node-a node-b]", defaultSnap.DistributionScope)
+	}
+
+	// Explicit --all-nodes redo clears RequestJSON.DistributionScope to nil while
+	// keeping RedoScopeJSON populated with the resolved targets and RedoMode=ALL.
+	allNodesPlan, err := buildRedoSubmissionPlan(context.Background(), db, def, "job-redo-all", &types.RedoTemplateFromImageReq{
+		Request:    &types.Request{RequestID: "req-redo-2"},
+		TemplateID: "tpl-all-nodes",
+		AllNodes:   true,
+	})
+	if err != nil {
+		t.Fatalf("buildRedoSubmissionPlan(all_nodes) failed: %v", err)
+	}
+	if allNodesPlan.redoJob.RedoMode != RedoModeAll {
+		t.Fatalf("all_nodes RedoMode = %q, want %q", allNodesPlan.redoJob.RedoMode, RedoModeAll)
+	}
+	if allNodesPlan.redoJob.RedoScopeJSON != `["node-a","node-b"]` {
+		t.Fatalf("all_nodes RedoScopeJSON = %q, want [\"node-a\",\"node-b\"]", allNodesPlan.redoJob.RedoScopeJSON)
+	}
+	allNodesSnap, err := unmarshalTemplateImageJobRequest(allNodesPlan.redoJob.RequestJSON)
+	if err != nil {
+		t.Fatalf("unmarshal all_nodes redo snapshot: %v", err)
+	}
+	if len(allNodesSnap.DistributionScope) != 0 {
+		t.Fatalf("all_nodes RequestJSON.DistributionScope = %v, want empty", allNodesSnap.DistributionScope)
+	}
 }
 
 func TestDetermineRedoModeSupportsScopedFailures(t *testing.T) {
@@ -1768,8 +1890,8 @@ func TestEnsureRedoTemplateNotInUseScopesNonJFSToTargetNodes(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB, nodeC}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB, nodeC}
 	})
 
 	origList := listRedoTemplateSandboxes
@@ -1825,7 +1947,7 @@ func TestEnsureRedoTemplateNotInUseScopesNonJFSToTargetNodes(t *testing.T) {
 
 	// HostIP-only sandbox match still blocks target node.
 	sandboxes[0] = &types.SandboxBriefData{SandboxID: "sb-a-ip", TemplateID: "tpl-1", HostIP: "10.0.0.1"}
-	err = ensureRedoTemplateNotInUse(context.Background(), "tpl-1", "cubebox", "s3", false, []*node.Node{nodeA})
+	err = ensureRedoTemplateNotInUse(context.Background(), "tpl-1", "cubebox", "xfs", false, []*node.Node{nodeA})
 	require.ErrorIs(t, err, ErrTemplateInUse)
 
 	// Non-JFS redo that needs a full rebuild checks cluster-wide (HostID == "") even when targeting node-b.
@@ -1919,8 +2041,8 @@ func TestResolveRedoAffectedNodesAndJFSHostFactGroups(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA1, nodeA2, nodeB1}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA1, nodeA2, nodeB1}
 	})
 
 	// Non-JFS reuse affects only requested targets; empty targets means 0 nodes (scoped=true).
@@ -1948,6 +2070,15 @@ func TestResolveRedoAffectedNodesAndJFSHostFactGroups(t *testing.T) {
 	affected, scoped = resolveRedoAffectedNodes("tpl-1", "cubebox", "jfs", false, []*node.Node{nodeA2})
 	require.True(t, scoped)
 	require.Equal(t, []*node.Node{nodeA2, nodeA1}, affected)
+
+	nodeA1.NodeLabels = map[string]string{constants.LabelMachineType: "T"}
+	nodeA2.NodeLabels = map[string]string{constants.LabelMachineType: "T"}
+	nodeA2.HostFacts.HostKernelRelease = "6.6.2"
+	affected, scoped = resolveRedoAffectedNodes("tpl-1", "cubebox", "cubestor", false, []*node.Node{nodeA2})
+	require.True(t, scoped)
+	require.ElementsMatch(t, []*node.Node{nodeA1, nodeA2}, affected)
+	nodeA1.NodeLabels, nodeA2.NodeLabels = nil, nil
+	nodeA2.HostFacts.HostKernelRelease = "5.15.0"
 
 	// JFS targeting a node without HostFacts falls back conservatively to cluster-wide (scoped=false).
 	affected, scoped = resolveRedoAffectedNodes("tpl-1", "cubebox", "jfs", false, []*node.Node{nodeNoFacts})
@@ -2022,7 +2153,6 @@ func TestSubmitRedoTemplateFromImageScopedInUseAndFullRebuild(t *testing.T) {
 	setupRedoCluster := func(t *testing.T, patches *gomonkey.Patches, nodes []*node.Node, listFn func(*types.ListCubeSandboxReq) *types.ListCubeSandboxRes) *[]string {
 		t.Helper()
 		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return nodes })
-		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList { return nodes })
 		var mu sync.Mutex
 		var seenHostIDs []string
 		origList := listRedoTemplateSandboxes
@@ -2420,8 +2550,8 @@ func TestPrepareRedoTemplateReplicasScopedInUse(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB}
 	})
 
 	cleanupCalls := 0
@@ -2429,8 +2559,12 @@ func TestPrepareRedoTemplateReplicasScopedInUse(t *testing.T) {
 		cleanupCalls++
 		return nil
 	})
-	patches.ApplyFunc(markJFSRedoReplicaRowsUnavailable, func(context.Context, string, []*node.Node) error { return nil })
-	patches.ApplyFunc(deleteJFSRedoReplicaRows, func(context.Context, string, []*node.Node) error { return nil })
+	patches.ApplyFunc(cleanupSharedRedoLocators, func(context.Context, string, []models.TemplateReplica, []templateCleanupLocator, string) error {
+		cleanupCalls++
+		return nil
+	})
+	patches.ApplyFunc(markJFSRedoReplicaRowsUnavailable, func(context.Context, string, []string) error { return nil })
+	patches.ApplyFunc(deleteJFSRedoReplicaRows, func(context.Context, string, []string) error { return nil })
 
 	var mu sync.Mutex
 	var seenHostIDs []string
@@ -2491,32 +2625,44 @@ func TestPrepareRedoTemplateReplicasScopedInUse(t *testing.T) {
 	require.Contains(t, seenHostIDs, "node-a")
 	require.Subset(t, []string{"node-b", "node-a"}, seenHostIDs)
 	require.Equal(t, 2, cleanupCalls)
+
+	// A peer still using the old kernel must block destructive redo.
+	nodeA.NodeLabels = map[string]string{constants.LabelMachineType: "T"}
+	nodeB.NodeLabels = map[string]string{constants.LabelMachineType: "T"}
+	nodeB.HostFacts.HostKernelRelease = "6.6.2"
+	for _, backend := range []string{"jfs", "cubestor"} {
+		seenHostIDs = nil
+		err := prepareRedoTemplateReplicas(context.Background(), "tpl-prep", "cubebox", nil, []*node.Node{nodeB}, backend)
+		require.ErrorIs(t, err, ErrTemplateInUse)
+		require.Contains(t, seenHostIDs, "node-a")
+		require.Equal(t, 2, cleanupCalls)
+	}
 }
 
 func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestructivePrepare(t *testing.T) {
 	nodeA := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
 	nodeB := &node.Node{InsID: "node-b", IP: "10.0.0.2", Healthy: true}
 
+	// A real row rather than a stubbed loader and writer: the terminal FAILED
+	// write goes through transitionTemplateImageJob, a conditional UPDATE, so
+	// the test has to observe what actually landed in the row instead of the
+	// values map a stub was handed.
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-ext4-guard",
+		TemplateID:  "tpl-ext4-guard",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  "artifact-stale",
+	}).Error)
+
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB}
 	})
 
-	var lastUpdate map[string]any
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-ext4-guard",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  "artifact-stale",
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		lastUpdate = values
-		return nil
-	})
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -2571,9 +2717,11 @@ func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestruct
 	}, "http://master.example")
 
 	require.Equal(t, []string{""}, seenHostIDs)
-	require.NotNil(t, lastUpdate)
-	require.Equal(t, JobStatusFailed, lastUpdate["status"])
-	require.Contains(t, lastUpdate["error_message"], ErrTemplateInUse.Error())
+
+	job, err := getTemplateImageJobRecordByID(context.Background(), "job-ext4-guard")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	require.Contains(t, job.ErrorMessage, ErrTemplateInUse.Error())
 }
 
 func TestTemplateInUseSeamsKeepDeleteFailOpenAndRedoFailClosed(t *testing.T) {
@@ -2595,8 +2743,8 @@ func TestTemplateInUseSeamsKeepDeleteFailOpenAndRedoFailClosed(t *testing.T) {
 	nodeA := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA}
 	})
 
 	origDeleteList := listTemplateSandboxes
@@ -2636,8 +2784,8 @@ func TestIsTemplateInUseOnNodesQueriesPeersInParallel(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList(nodes)
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return nodes
 	})
 
 	origRedoList := listRedoTemplateSandboxes
@@ -2691,25 +2839,21 @@ func TestRunRedoTemplateImageJobDistributingChecksInUseBeforeArtifactCleanup(t *
 		},
 	})
 
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-dist-guard",
+		TemplateID:  "tpl-dist-guard",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  "artifact-ready",
+	}).Error)
+
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB}
 	})
 
-	var lastUpdate map[string]any
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-dist-guard",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  "artifact-ready",
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		lastUpdate = values
-		return nil
-	})
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -2769,9 +2913,11 @@ func TestRunRedoTemplateImageJobDistributingChecksInUseBeforeArtifactCleanup(t *
 	}, "http://master.example")
 
 	require.Equal(t, []string{"node-b"}, seenHostIDs)
-	require.NotNil(t, lastUpdate)
-	require.Equal(t, JobStatusFailed, lastUpdate["status"])
-	require.Contains(t, lastUpdate["error_message"], ErrTemplateInUse.Error())
+
+	job, err := getTemplateImageJobRecordByID(context.Background(), "job-dist-guard")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	require.Contains(t, job.ErrorMessage, ErrTemplateInUse.Error())
 }
 
 func TestRedoInUseScopeCovers(t *testing.T) {
@@ -2781,8 +2927,8 @@ func TestRedoInUseScopeCovers(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB, nodeC}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB, nodeC}
 	})
 
 	_, scopedA := newRedoInUseScope("tpl-scope", "cubebox", "xfs", false, []*node.Node{nodeA})
@@ -2819,8 +2965,8 @@ func TestListSandboxesForTemplateCheckFailsClosedOnCancelledContext(t *testing.T
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB}
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{nodeA, nodeB}
 	})
 
 	origRedoList := listRedoTemplateSandboxes
@@ -2916,6 +3062,15 @@ func TestJobModelToInfoIncludesRedoMetadata(t *testing.T) {
 }
 
 func TestRunRedoTemplateImageJobStopsOnArtifactCleanupFailure(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-1",
+		TemplateID:  "tpl-1",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  "artifact-1",
+	}).Error)
+
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
@@ -2930,19 +3085,6 @@ func TestRunRedoTemplateImageJobStopsOnArtifactCleanupFailure(t *testing.T) {
 		},
 	})
 
-	var lastUpdate map[string]any
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-1",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  "artifact-1",
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		lastUpdate = values
-		return nil
-	})
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -2993,15 +3135,10 @@ func TestRunRedoTemplateImageJobStopsOnArtifactCleanupFailure(t *testing.T) {
 		TemplateID: "tpl-1",
 	}, "http://master.example")
 
-	if lastUpdate == nil {
-		t.Fatal("expected job status update")
-	}
-	if lastUpdate["status"] != JobStatusFailed {
-		t.Fatalf("unexpected status update: %+v", lastUpdate)
-	}
-	if got, _ := lastUpdate["error_message"].(string); !strings.Contains(got, "cleanup artifact before redistribute failed") {
-		t.Fatalf("unexpected error message: %q", got)
-	}
+	job, err := getTemplateImageJobRecordByID(context.Background(), "job-1")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	require.Contains(t, job.ErrorMessage, "cleanup artifact before redistribute failed")
 }
 
 func TestRunRedoTemplateImageJobReloadsArtifactAfterBuildLock(t *testing.T) {
@@ -3059,17 +3196,14 @@ func TestRunRedoTemplateImageJobReloadsArtifactAfterBuildLock(t *testing.T) {
 	generatedToken := ""
 	generatedSHA := ""
 
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-1",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  artifactID,
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		return nil
-	})
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-lock-refresh",
+		TemplateID:  "tpl-1",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  artifactID,
+	}).Error)
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -3201,20 +3335,15 @@ func TestRunRedoTemplateImageJobFailsOnArtifactReloadError(t *testing.T) {
 	reloadErr := errors.New("database connection reset")
 	targets := []*node.Node{{InsID: "node-a", IP: "10.0.0.1", Healthy: true}}
 	lookupCalls := 0
-	var lastUpdate map[string]any
 
-	patches.ApplyFunc(getTemplateImageJobRecordByID, func(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
-		return &models.TemplateImageJob{
-			JobID:       jobID,
-			TemplateID:  "tpl-1",
-			ResumePhase: JobPhaseDistributing,
-			ArtifactID:  artifactID,
-		}, nil
-	})
-	patches.ApplyFunc(updateTemplateImageJob, func(ctx context.Context, jobID string, values map[string]any) error {
-		lastUpdate = values
-		return nil
-	})
+	db := newBuiltCallbackTestDB(t)
+	require.NoError(t, db.Create(&models.TemplateImageJob{
+		JobID:       "job-reload-error",
+		TemplateID:  "tpl-1",
+		Status:      JobStatusRunning,
+		ResumePhase: JobPhaseDistributing,
+		ArtifactID:  artifactID,
+	}).Error)
 	patches.ApplyFunc(unmarshalTemplateImageJobRequest, func(payload string) (*types.CreateTemplateFromImageReq, error) {
 		return &types.CreateTemplateFromImageReq{
 			Request:           &types.Request{RequestID: "req-1"},
@@ -3254,16 +3383,16 @@ func TestRunRedoTemplateImageJobFailsOnArtifactReloadError(t *testing.T) {
 	if lookupCalls != 3 {
 		t.Fatalf("artifact lookups = %d, want reusability gate + foreign re-check + locked reload", lookupCalls)
 	}
-	if lastUpdate == nil || lastUpdate["status"] != JobStatusFailed || lastUpdate["phase"] != JobPhaseBuildingExt4 {
-		t.Fatalf("unexpected redo failure update: %+v", lastUpdate)
-	}
+	job, err := getTemplateImageJobRecordByID(context.Background(), "job-reload-error")
+	require.NoError(t, err)
+	require.Equal(t, JobStatusFailed, job.Status)
+	require.Equal(t, JobPhaseBuildingExt4, job.Phase)
 	// prepareRootfsArtifactForRedoBuild deliberately collapses the reload
 	// error into "not reusable", and with local ext4 builds disabled in
 	// CubeMaster the only honest outcome is failing the job so the caller
 	// forwards a full rebuild to CubeTemplateCenter.
-	if got, _ := lastUpdate["error_message"].(string); !strings.Contains(got, "full rebuild") || !strings.Contains(got, "CubeTemplateCenter") {
-		t.Fatalf("unexpected reload failure message: %q", got)
-	}
+	require.Contains(t, job.ErrorMessage, "full rebuild")
+	require.Contains(t, job.ErrorMessage, "CubeTemplateCenter")
 }
 
 func TestTemplateImageSubmit_FailFastNodes(t *testing.T) {
@@ -3452,4 +3581,231 @@ func TestNormalizeTemplateImageRequestCgroupMode(t *testing.T) {
 			t.Fatalf("NormalizeRequest(%q): expected error, got nil", bad)
 		}
 	}
+}
+
+func TestSharedRedoAfterConsumerRebind(t *testing.T) {
+	builder := sharedNode("builder", "6.6.1", "T")
+	peer := sharedNode("consumer", "6.6.2", "T")
+	builder.IP, peer.IP = "192.0.2.1", "192.0.2.2"
+	id, ok := jfsNodeVariantID("tpl", builder)
+	require.True(t, ok)
+	rows := []models.TemplateReplica{{
+		NodeID: builder.ID(), TemplateVariantID: id, OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(builder.HostFacts), OriginMachineType: "T",
+	}}
+	// The consumer restored the builder's package before its label changed.
+	key, _, valid := replicaRestoreKey("tpl", &rows[0])
+	require.True(t, valid)
+	group, ok := sharedRestoreGroup(peer)
+	require.True(t, ok)
+	require.Equal(t, key.group, group)
+	peer.NodeLabels[constants.LabelMachineType] = "U"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{builder, peer} })
+	reachedCleanup := errors.New("reached cleanup")
+	patches.ApplyFunc(markJFSRedoReplicaRowsUnavailable, func(context.Context, string, []string) error { return reachedCleanup })
+	original := listRedoTemplateSandboxes
+	t.Cleanup(func() { listRedoTemplateSandboxes = original })
+	for _, tc := range []struct {
+		name, variant string
+		want          error
+	}{
+		{"in use", id, ErrTemplateInUse},
+		{"legacy consumer", "", ErrTemplateInUse},
+		{"other physical package", id + "-00112233", reachedCleanup},
+	} {
+		for _, backend := range []string{"jfs", "cubestor"} {
+			t.Run(backend+"/"+tc.name, func(t *testing.T) {
+				listRedoTemplateSandboxes = func(_ context.Context, req *types.ListCubeSandboxReq) *types.ListCubeSandboxRes {
+					res := &types.ListCubeSandboxRes{Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success)}}
+					if req.HostID == peer.ID() || req.HostID == "" {
+						res.Data = []*types.SandboxBriefData{{HostID: peer.ID(), TemplateID: "tpl", Labels: map[string]string{constants.CubeAnnotationJFSTemplateVariantID: tc.variant}}}
+					}
+					return res
+				}
+				err := prepareRedoTemplateReplicas(context.Background(), "tpl", "cubebox", rows, []*node.Node{builder}, backend)
+				require.ErrorIs(t, err, tc.want)
+			})
+		}
+	}
+}
+
+func TestSharedRedoAfterBuilderRebind(t *testing.T) {
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+	builder := sharedNode("builder", "6.6.1", "T")
+	peer := sharedNode("peer", "6.6.2", "T")
+	builder.IP, peer.IP = "192.0.2.1", "192.0.2.2"
+	id, ok := jfsNodeVariantID("tpl", builder)
+	require.True(t, ok)
+	rows := []models.TemplateReplica{{
+		NodeID: builder.ID(), TemplateVariantID: id, Status: ReplicaStatusFailed,
+		OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(builder.HostFacts), OriginMachineType: "T",
+	}}
+	builder.NodeLabels[constants.LabelMachineType] = "U"
+	localcache.SetNodeForTest(builder)
+	nodes := []*node.Node{builder, peer}
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return nodes })
+	t.Run("new group leaves the old package alone", func(t *testing.T) {
+		require.Empty(t, jfsRedoCleanupLocators("tpl", rows, []*node.Node{builder}))
+	})
+	t.Run("failed only selects the original group", func(t *testing.T) {
+		targets, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.NoError(t, err)
+		require.Equal(t, []*node.Node{peer}, targets)
+	})
+	t.Run("redo of both groups still protects live consumers", func(t *testing.T) {
+		locs := jfsRedoCleanupLocators("tpl", rows, nodes)
+		require.Len(t, locs, 1)
+		require.Equal(t, peer.ID(), locs[0].NodeID)
+		original := listRedoTemplateSandboxes
+		t.Cleanup(func() { listRedoTemplateSandboxes = original })
+		listRedoTemplateSandboxes = func(_ context.Context, req *types.ListCubeSandboxReq) *types.ListCubeSandboxRes {
+			res := &types.ListCubeSandboxRes{Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success)}}
+			if req.HostID == peer.ID() || req.HostID == "" {
+				res.Data = []*types.SandboxBriefData{{HostID: peer.ID(), TemplateID: "tpl"}}
+			}
+			return res
+		}
+		for _, backend := range []string{"jfs", "cubestor"} {
+			require.ErrorIs(t, prepareRedoTemplateReplicas(context.Background(), "tpl", "cubebox", rows, nodes, backend), ErrTemplateInUse)
+		}
+	})
+}
+
+func TestResolveRedoTargetsFailedOnlyFallbackWhenOriginalGroupGone(t *testing.T) {
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+
+	t.Run("unbound failed node upgraded kernel still heals", func(t *testing.T) {
+		n := sharedNode("n1", "6.6.1", "")
+		id, ok := jfsNodeVariantID("tpl", n)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{{
+			NodeID: n.ID(), TemplateVariantID: id, Status: ReplicaStatusFailed,
+			OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(n.HostFacts),
+		}}
+		upgraded := sharedNode("n1", "6.6.2", "")
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{upgraded} })
+
+		targets, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.NoError(t, err)
+		require.Equal(t, []*node.Node{upgraded}, targets)
+
+		// Cleanup plan must include the old failed variant on n1 before UpsertReplica overwrites it.
+		locs, _ := planSharedRedoCleanup("tpl", rows, targets)
+		require.Len(t, locs, 1)
+		require.Equal(t, id, locs[0].TemplateVariantID)
+	})
+
+	t.Run("corrupt origin facts falls back to failed node", func(t *testing.T) {
+		n := sharedNode("n1", "6.6.1", "T")
+		id, ok := jfsNodeVariantID("tpl", n)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{{
+			NodeID: n.ID(), TemplateVariantID: id, Status: ReplicaStatusFailed,
+			OriginHostFactsJSON: "{invalid-json", OriginMachineType: "T",
+		}}
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{n} })
+
+		targets, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.NoError(t, err)
+		require.Equal(t, []*node.Node{n}, targets)
+		locs, _ := planSharedRedoCleanup("tpl", rows, targets)
+		require.Len(t, locs, 1)
+		require.Equal(t, id, locs[0].TemplateVariantID)
+	})
+
+	t.Run("sole failed node rebound with no peers left in old group falls back when new group has no READY package", func(t *testing.T) {
+		n := sharedNode("n1", "6.6.1", "T")
+		id, ok := jfsNodeVariantID("tpl", n)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{{
+			NodeID: n.ID(), TemplateVariantID: id, Status: ReplicaStatusFailed,
+			OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(n.HostFacts), OriginMachineType: "T",
+		}}
+		rebound := sharedNode("n1", "6.6.1", "U")
+		localcache.SetNodeForTest(rebound)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{rebound} })
+
+		targets, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.NoError(t, err)
+		require.Equal(t, []*node.Node{rebound}, targets)
+		locs, _ := planSharedRedoCleanup("tpl", rows, targets)
+		require.Len(t, locs, 1)
+		require.Equal(t, id, locs[0].TemplateVariantID)
+	})
+
+	t.Run("rebound failed node does not tear down unrelated healthy group on failed-only redo", func(t *testing.T) {
+		nA := sharedNode("nA", "6.6.1", "T")
+		nB := sharedNode("nB", "6.6.2", "U")
+		idT, ok := jfsNodeVariantID("tpl", nA)
+		require.True(t, ok)
+		idU, ok := jfsNodeVariantID("tpl", nB)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{
+			{
+				NodeID: nA.ID(), TemplateVariantID: idT, Status: ReplicaStatusFailed, CleanupRequired: true,
+				OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(nA.HostFacts), OriginMachineType: "T",
+			},
+			{
+				NodeID: nB.ID(), TemplateVariantID: idU, Status: ReplicaStatusReady,
+				OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(nB.HostFacts), OriginMachineType: "U",
+			},
+		}
+		reboundA := sharedNode("nA", "6.6.1", "U")
+		localcache.SetNodeForTest(reboundA)
+		localcache.SetNodeForTest(nB)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{reboundA, nB} })
+
+		_, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.ErrorIs(t, err, ErrNoFailedTemplateReplicas)
+	})
+
+	t.Run("not-ready peer in original group prevents premature orphan fallback and cleanup", func(t *testing.T) {
+		t.Cleanup(localcache.ResetNodeCacheForTest())
+		builder := sharedNode("builder", "6.6.1", "T")
+		notReadyPeer := sharedNode("peer-t", "6.6.2", "T")
+		notReadyPeer.Healthy = false
+		idT, ok := jfsNodeVariantID("tpl", builder)
+		require.True(t, ok)
+		rows := []models.TemplateReplica{{
+			NodeID: builder.ID(), TemplateVariantID: idT, Status: ReplicaStatusFailed, CleanupRequired: true,
+			OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(builder.HostFacts), OriginMachineType: "T",
+		}}
+		reboundBuilder := sharedNode("builder", "6.6.1", "U")
+		localcache.SetNodeForTest(reboundBuilder)
+		localcache.SetNodeForTest(notReadyPeer)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return []*node.Node{reboundBuilder} })
+
+		_, err := resolveRedoTargets("cubebox", &types.RedoTemplateFromImageReq{TemplateID: "tpl", FailedOnly: true}, rows)
+		require.ErrorIs(t, err, ErrNoFailedTemplateReplicas)
+		require.Empty(t, jfsRedoCleanupLocators("tpl", rows, []*node.Node{reboundBuilder}))
+	})
+}
+
+func TestBuildCommitRedoSubmissionPlanRejectsAllNodes(t *testing.T) {
+	def := &models.TemplateDefinition{
+		TemplateID:      "tpl-commit-all-nodes",
+		OriginSandboxID: "sbx-origin",
+		InstanceType:    "cubebox",
+		StorageBackend:  constants.SnapshotBackendJFS,
+	}
+	latestJob := &models.TemplateImageJob{AttemptNo: 1}
+	_, err := buildCommitRedoSubmissionPlan(context.Background(), def, latestJob, "job-1", &types.RedoTemplateFromImageReq{
+		TemplateID: def.TemplateID,
+		AllNodes:   true,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "only supported for image-based templates")
 }

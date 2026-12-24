@@ -838,7 +838,7 @@ func Init() (*Config, error) {
 		return nil, fmt.Errorf("validate config fail:%v", err)
 	}
 	cfg = newCfg
-	fmt.Printf("cfg:%s\n", configForLog(cfg))
+	CubeLog.Infof("cfg:%s", configForLog(cfg))
 	return newCfg, nil
 }
 

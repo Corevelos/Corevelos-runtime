@@ -20,10 +20,10 @@
 #include "dns_response.h"
 
 /* create_port_mapping_session installs an egress_sessions entry for a
- * port_mapping connection. Called on the inbound path (SYN for a new
- * connection, or a non-SYN packet whose session was reaped and is being
- * rebuilt). vm_ip and gen are the sandbox identity read from mvm_meta by the
- * caller; both belong in this entry so the key and the value name the same
+ * port_mapping connection. Called on the inbound path for a client SYN opening
+ * a new connection (unsolicited non-SYN packets without an active session are
+ * reset/dropped). vm_ip and gen are the sandbox identity read from mvm_meta by
+ * the caller; both belong in this entry so the key and the value name the same
  * sandbox. */
 static __always_inline void create_port_mapping_session(__be32 vm_ip, __u32 gen,
 							__be32 peer_ip, __be16 peer_port,
@@ -50,8 +50,13 @@ static __always_inline void create_port_mapping_session(__be32 vm_ip, __u32 gen,
 	bpf_map_update_elem(&egress_sessions, &pkey, &sess, BPF_ANY);
 }
 
-static int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct tcphdr *l4,
-			 struct mvm_port *mvm_port)
+/* from_world can tail-call the DNS response pipeline. Linux 5.4 rejects
+ * any program mixing tail calls and BPF subcalls, even on separate protocol
+ * branches. Force every NAT helper inline instead of relying on clang's
+ * version-dependent inlining decisions.
+ */
+static __always_inline int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3,
+					 struct tcphdr *l4, struct mvm_port *mvm_port)
 {
 	__u32 old_daddr, new_daddr, tcp_csum_off;
 	struct mvm_meta *meta;
@@ -76,7 +81,7 @@ static int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr 
 
 	/* Track the port_mapping connection's generation. A rollback leaves a
 	 * stale entry: a new-connection SYN replaces it, any other packet is
-	 * reset, and an aged (reaped) session is rebuilt below. */
+	 * reset. An absent session is only opened by a client SYN. */
 	now = bpf_ktime_get_ns();
 	port_mapping_key(&pkey, vm_ip, l3->saddr, l4->source, mvm_port->listen_port);
 	sess = bpf_map_lookup_elem(&egress_sessions, &pkey);
@@ -94,16 +99,18 @@ static int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr 
 		sess = NULL;
 	}
 	if (!sess) {
-		/* New connection (SYN), a SYN replacing a rolled-back session,
-		 * or a rebuilt aged one (non-SYN). */
-		if (l4->syn && !l4->ack)
-			create_port_mapping_session(vm_ip, gen, l3->saddr, l4->source, mvm_port,
-						    l3->daddr, l4->dest, skb->ingress_ifindex,
-						    now, TCP_CONNTRACK_SYN_SENT);
-		else
-			create_port_mapping_session(vm_ip, gen, l3->saddr, l4->source, mvm_port,
-						    l3->daddr, l4->dest, skb->ingress_ifindex,
-						    now, TCP_CONNTRACK_ESTABLISHED);
+		/* Only a client SYN may open a port-mapping session. Unsolicited
+		 * non-SYN packets cannot reconstruct an absent session (prevents
+		 * pairing with outbound non-SYN packets for egress bypass). */
+		if (!(l4->syn && !l4->ack)) {
+			update_metrics(vm_ip, skb->len, SANDBOX_METRIC_INGRESS,
+				      SANDBOX_METRIC_DROP);
+			return l4->rst ? TC_ACT_SHOT :
+			       tcp_send_reset(skb, skb->ingress_ifindex, l3->saddr);
+		}
+		create_port_mapping_session(vm_ip, gen, l3->saddr, l4->source, mvm_port,
+					    l3->daddr, l4->dest, skb->ingress_ifindex,
+					    now, TCP_CONNTRACK_SYN_SENT);
 	} else {
 		/* Port mapping conntrack orientation: the outside client is
 		 * IP_CT_DIR_ORIGINAL, while the guest VM server is IP_CT_DIR_REPLY. */
@@ -171,10 +178,10 @@ static int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr 
 
 	update_metrics(vm_ip, skb->len, SANDBOX_METRIC_INGRESS,
 		      SANDBOX_METRIC_FORWARDED);
-	return bpf_redirect(mvm_port->ifindex, 0);
+	return redirect_inbound(skb, mvm_port->ifindex, meta);
 }
 
-static int tcp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct tcphdr *l4)
+static __always_inline int tcp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct tcphdr *l4)
 {
 	__u32 old_daddr, new_daddr, tcp_csum_off;
 	struct ingress_session *isess;
@@ -380,7 +387,7 @@ static __always_inline bool udp_nat_rewrite(struct __sk_buff *skb,
 	return true;
 }
 
-static int udp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct udphdr *l4)
+static __always_inline int udp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct udphdr *l4)
 {
 	struct dns_response_state *rstate;
 	struct session_key key = {};
@@ -448,7 +455,8 @@ static int udp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphd
 	return bpf_redirect(vm_ifindex, 0);
 }
 
-static int icmp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct icmphdr *l4)
+static __always_inline int icmp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3,
+					    struct icmphdr *l4)
 {
 	__u32 old_daddr, new_daddr, icmp_csum_off;
 	__u16 old_id, new_id;

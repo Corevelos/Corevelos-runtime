@@ -8,6 +8,10 @@ Cubelet 轻量、后端可替换、标准部署默认关闭。
 采集范围：
 
 - Cubelet `/v1/metrics/resource` 暴露的沙箱 CPU、内存和实例计数。
+- Cubelet `/v1/metrics/network` 暴露的 CubeVS 网络指标（SNAT 端口压力、各沙箱
+  流量与丢包），由独立的 `cubesandbox-network` 任务以更慢的固定周期
+  （`30s`/`10s`）抓取，因为该端点基数更高且最多同时处理两个抓取请求
+  （见[网络指标](../guide/network-metrics.md)）。
 - `/data/cubelet/log/<sandbox-id>/{stdout,stderr}` 中的沙箱标准输出/标准错误日志。
 
 Prometheus、Grafana 和 Loki / Elasticsearch 日志后端可以一键部署，但只存储和
@@ -150,7 +154,7 @@ receivers:
 - one-click：`.env` 中 `ONE_CLICK_ENABLE_OBSERVABILITY=1`
 - Helm：`--set observability.enabled=true`
 
-Terraform 部署不包含可观测性安装。日志后端通过
+日志后端通过
 `CUBE_LOGS_BACKEND=loki|elasticsearch`（one-click/systemd）或
 `observability.logs.backend`（Helm）选择。一次只启用一个日志后端。
 

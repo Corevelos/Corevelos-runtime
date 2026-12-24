@@ -12,17 +12,34 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+// resolveTemplateNodes picks the healthy nodes a request scope names, by
+// node ID or host IP. Every scope entry must match: a request naming a node
+// that is gone or unhealthy is rejected.
 func resolveTemplateNodes(instanceType string, scope []string) ([]*node.Node, error) {
+	return matchTemplateNodes(instanceType, scope, true)
+}
+
+// resolveBackfillNodes is resolveTemplateNodes without the all-or-nothing
+// check. A stored scope is a snapshot of the nodes that existed when the job
+// ran; once one of them leaves or turns unhealthy, the strict check would
+// fail the template on every tick and stop backfill to the nodes that are
+// still in scope. Entries without a healthy match are skipped instead, and a
+// scope of blank entries only means unscoped (the strict path rejects it).
+func resolveBackfillNodes(instanceType string, scope []string) ([]*node.Node, error) {
+	return matchTemplateNodes(instanceType, scope, false)
+}
+
+func matchTemplateNodes(instanceType string, scope []string, strict bool) ([]*node.Node, error) {
 	nodes := healthyTemplateNodes(instanceType)
 	if len(nodes) == 0 {
 		return nil, ErrNoTemplateNodes
@@ -37,6 +54,9 @@ func resolveTemplateNodes(instanceType string, scope []string) ([]*node.Node, er
 			continue
 		}
 		allowed[item] = struct{}{}
+	}
+	if !strict && len(allowed) == 0 {
+		return nodes, nil
 	}
 	selected := make([]*node.Node, 0, len(nodes))
 	matched := make(map[string]struct{})
@@ -54,16 +74,18 @@ func resolveTemplateNodes(instanceType string, scope []string) ([]*node.Node, er
 			matched[item.HostIP()] = struct{}{}
 		}
 	}
-	missing := make([]string, 0)
-	for _, item := range scope {
-		if _, ok := matched[item]; ok {
-			continue
+	if strict {
+		missing := make([]string, 0)
+		for _, item := range scope {
+			if _, ok := matched[item]; ok {
+				continue
+			}
+			missing = append(missing, item)
 		}
-		missing = append(missing, item)
-	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		return nil, fmt.Errorf("target nodes are not healthy or not found: %s", strings.Join(missing, ","))
+		if len(missing) > 0 {
+			sort.Strings(missing)
+			return nil, fmt.Errorf("target nodes are not healthy or not found: %s", strings.Join(missing, ","))
+		}
 	}
 	if len(selected) == 0 {
 		return nil, ErrNoTemplateNodes
@@ -74,7 +96,7 @@ func resolveTemplateNodes(instanceType string, scope []string) ([]*node.Node, er
 // templateBuildTargets narrows the nodes a template is built on.
 //
 // Shared-remote backends (jfs, cubestor) keep template objects in a shared
-// remote tree that every node mounts and partition templates by CPU/kernel
+// remote tree that every node mounts and partition templates by
 // restore compatibility, so one representative of every known host-fact class
 // builds a physical variant.
 func templateBuildTargets(backend string, variants bool, nodes []*node.Node) []*node.Node {
@@ -86,7 +108,7 @@ func templateBuildTargets(backend string, variants bool, nodes []*node.Node) []*
 		if n == nil || n.HostFacts == nil {
 			continue
 		}
-		key, ok := hostcompat.VariantKey(n.HostFacts.CPUIDHash, n.HostFacts.HostKernelRelease)
+		key, ok := sharedBuildGroup(n)
 		if !ok {
 			continue
 		}
@@ -191,6 +213,18 @@ func normalizeTemplateImageRequest(req *types.CreateTemplateFromImageReq) (*type
 	if err := validateTemplateKernelCmdline(cloned.ContainerOverrides); err != nil {
 		return nil, err
 	}
+	// Host aliases are validated and normalized here, before the build job is
+	// created: a deterministic input error must fail at submission, not from
+	// the BUILT callback after an artifact row has already been claimed.
+	if cloned.ContainerOverrides != nil {
+		hostAliases, err := normalizeTemplateHostAliases(cloned.ContainerOverrides)
+		if err != nil {
+			return nil, err
+		}
+		overrides := *cloned.ContainerOverrides
+		overrides.HostAliases = hostAliases
+		cloned.ContainerOverrides = &overrides
+	}
 	for _, hook := range []struct {
 		name string
 		argv []string
@@ -222,6 +256,73 @@ func normalizeTemplateImageRequest(req *types.CreateTemplateFromImageReq) (*type
 		return nil, err
 	}
 	return &cloned, nil
+}
+
+// validateTemplateHostAliasHostname rejects a /etc/hosts name that would
+// change how the file is parsed. Field separators, comments and control
+// characters (including embedded line breaks) can silently drop, split or
+// comment out an entry. The name is expected to be already trimmed.
+func validateTemplateHostAliasHostname(name string) error {
+	if name == "" {
+		return errors.New("hostname is empty")
+	}
+	for _, r := range name {
+		switch {
+		case r == ' ', r == '\t', r == ':', r == '#':
+			return fmt.Errorf("hostname %q must not contain %q", name, r)
+		case unicode.IsControl(r):
+			return fmt.Errorf("hostname %q must not contain control characters", name)
+		}
+	}
+	return nil
+}
+
+// normalizeTemplateHostAliases validates and normalizes the extra /etc/hosts
+// entries of a template request. It runs at submission, before the build job
+// is created, so a deterministic input error fails fast instead of surfacing
+// from the BUILT callback after a BUILDING artifact row was claimed.
+//
+// This is the only place host aliases are validated: CubeAPI and
+// cubemastercli both forward to it through
+// normalizeTemplateImageRequest, so a second copy of the rule could only
+// drift from this one.
+func normalizeTemplateHostAliases(overrides *types.ContainerOverrides) ([]*types.HostAlias, error) {
+	if overrides == nil || len(overrides.HostAliases) == 0 {
+		return nil, nil
+	}
+	out := make([]*types.HostAlias, 0, len(overrides.HostAliases))
+	for _, alias := range overrides.HostAliases {
+		if alias == nil {
+			// A null entry is malformed input like any other; dropping it
+			// silently would turn `host_aliases: [null]` into "no aliases".
+			return nil, errors.New("container_overrides.host_aliases: entry must not be null")
+		}
+		ip := strings.TrimSpace(alias.Ip)
+		if net.ParseIP(ip) == nil {
+			return nil, fmt.Errorf("container_overrides.host_aliases: invalid ip %q", alias.Ip)
+		}
+		names := make([]string, 0, len(alias.Hostnames))
+		seen := make(map[string]struct{}, len(alias.Hostnames))
+		for _, name := range alias.Hostnames {
+			name = strings.TrimSpace(name)
+			if err := validateTemplateHostAliasHostname(name); err != nil {
+				return nil, fmt.Errorf("container_overrides.host_aliases: %w", err)
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			names = append(names, name)
+		}
+		if len(names) == 0 {
+			return nil, fmt.Errorf("container_overrides.host_aliases: host %s requires at least one hostname", ip)
+		}
+		out = append(out, &types.HostAlias{Ip: ip, Hostnames: names})
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 // validateTemplateKernelCmdline rejects an invalid cmdline annotation before

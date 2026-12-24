@@ -402,11 +402,9 @@ impl EgressRulesInput {
 /// Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
 /// see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
 ///
-/// `on_timeout` decides what happens when the sandbox idle timer fires; the
-/// historical default is "kill" (delete the sandbox) which matches today's
-/// behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-/// it tells the proxy/sidecar to wake a paused sandbox up automatically when
-/// activity arrives, instead of returning an error.
+/// `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+/// the default) or "pause". With "pause", enabling `auto_resume` allows an
+/// authorized incoming request to wake the sandbox.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct SandboxLifecycleConfig {
     /// "kill" (default) | "pause".
@@ -541,7 +539,7 @@ pub struct NewSandbox {
     #[serde(rename = "volumeMounts", skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
 
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
+    /// CoW backend (xfs | jfs | cubestor). Omitted = inherit from the template, else xfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
@@ -577,10 +575,33 @@ pub struct NewSandbox {
     #[schema(minimum = 1)]
     pub cpu: Option<u32>,
 
+    /// E2B SDK compatibility: optional requested CPU in whole vCPUs (e.g. 4 = 4000 millicores,
+    /// within template [cpu, maxCpu]). Validated against `cpu` when both are provided.
+    #[serde(
+        rename = "cpuCount",
+        alias = "cpu_count",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(minimum = 1)]
+    pub cpu_count: Option<u32>,
+
     /// Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(minimum = 1)]
     pub memory: Option<u32>,
+
+    /// E2B SDK compatibility: optional requested memory in MiB (alias for `memory`, within
+    /// template [memory, maxMemory], 128 MiB step). Validated against `memory` when both are
+    /// provided.
+    #[serde(
+        rename = "memoryMB",
+        alias = "memory_mb",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(minimum = 1)]
+    pub memory_mb: Option<u32>,
 
     /// Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
     /// Must be >= the template/snapshot baseline rootfs size (scale-up only), a multiple of 512Mi,
@@ -903,7 +924,7 @@ pub struct ListedSandbox {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    /// Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
     #[serde(
         rename = "endAt",
         default,
@@ -947,6 +968,27 @@ pub struct ListedSandbox {
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
     #[serde(rename = "restartStatus", skip_serializing_if = "Option::is_none")]
     pub restart_status: Option<RestartStatus>,
+    /// CoW storage backend (xfs | jfs | cubestor). Omitted when unreported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Active pause snapshot ID when the sandbox is paused.
+    #[serde(rename = "pauseSnapshotID", skip_serializing_if = "Option::is_none")]
+    pub pause_snapshot_id: Option<String>,
+    /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
+    #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
+    pub pause_remote_status: Option<String>,
+    /// Optional paused-state retention period in seconds. Always serialized
+    /// (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+    /// the key on every `ListedSandbox` response.
+    #[serde(rename = "pausedRetentionSeconds", default)]
+    #[schema(required = true, nullable = true)]
+    pub paused_retention_seconds: Option<i64>,
+    /// When a paused sandbox will be deleted under its paused retention policy.
+    /// Always serialized (explicit `null` while running or when no paused
+    /// retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+    #[serde(rename = "expiresAt", default)]
+    #[schema(required = true, nullable = true)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Detailed sandbox info returned by GET /sandboxes/{sandboxID}.
@@ -962,7 +1004,7 @@ pub struct SandboxDetail {
     pub client_id: String,
     #[serde(rename = "startedAt")]
     pub started_at: DateTime<Utc>,
-    /// Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+    /// Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
     #[serde(
         rename = "endAt",
         default,
@@ -1016,6 +1058,27 @@ pub struct SandboxDetail {
     pub restart_status: Option<RestartStatus>,
     #[serde(rename = "configuredQos", skip_serializing_if = "Option::is_none")]
     pub configured_qos: Option<QosConfig>,
+    /// CoW storage backend (xfs | jfs | cubestor). Omitted when unreported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Active pause snapshot ID when the sandbox is paused.
+    #[serde(rename = "pauseSnapshotID", skip_serializing_if = "Option::is_none")]
+    pub pause_snapshot_id: Option<String>,
+    /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
+    #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
+    pub pause_remote_status: Option<String>,
+    /// Optional paused-state retention period in seconds. Always serialized
+    /// (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+    /// the key on every `SandboxDetail` response.
+    #[serde(rename = "pausedRetentionSeconds", default)]
+    #[schema(required = true, nullable = true)]
+    pub paused_retention_seconds: Option<i64>,
+    /// When a paused sandbox will be deleted under its paused retention policy.
+    /// Always serialized (explicit `null` while running or when no paused
+    /// retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+    #[serde(rename = "expiresAt", default)]
+    #[schema(required = true, nullable = true)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 // ─── Sandbox — pause/resume/connect/snapshot ──────────────────────────────
@@ -1038,13 +1101,22 @@ pub struct ResumedSandbox {
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct ConnectSandbox {
     /// Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-    /// and a positive value ensures at least that much remaining lifetime. For an
-    /// already-running sandbox, a shorter positive window is ignored; use
-    /// POST /sandboxes/{id}/timeout to shorten it.
+    /// and a positive value ensures at least that much remaining idle time without
+    /// shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+    /// to shorten it.
     /// Zero and values below -1 are invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(custom(function = "validate_connect_timeout_value"))]
     pub timeout: Option<i32>,
+    /// Compute node IDs or host IPs eligible to host the sandbox when resuming
+    /// a paused sandbox (ignored if the sandbox is already running).
+    #[serde(
+        rename = "distributionScope",
+        alias = "distribution_scope",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub distribution_scope: Option<Vec<String>>,
 }
 
 /// Request body for POST /sandboxes/{id}/snapshots.
@@ -1054,7 +1126,7 @@ pub struct CreateSnapshotRequest {
     /// Lifetime from READY in seconds; omitted or zero means no expiration.
     #[serde(default, rename = "ttlSeconds", alias = "ttl_seconds")]
     pub ttl_seconds: Option<i64>,
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs.
+    /// CoW backend (xfs | jfs | cubestor). Empty means xfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Snapshot artifact mode: full | fs-only | filesystem (E2B alias).
@@ -1080,7 +1152,7 @@ pub struct SnapshotInfo {
     pub names: Vec<String>,
     #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// CoW backend that produced this snapshot (xfs | jfs | cubestor).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
@@ -1104,7 +1176,7 @@ pub struct ListSnapshotsQuery {
     pub next_token: Option<String>,
     /// Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0)
     pub name: Option<String>,
-    /// Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// Filter by CoW backend (xfs | jfs | cubestor).
     pub backend: Option<String>,
 }
 
@@ -1123,7 +1195,7 @@ pub struct SnapshotListItem {
     pub created_at: Option<DateTime<Utc>>,
     #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
-    /// CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+    /// CoW backend that produced this snapshot (xfs | jfs | cubestor).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Shared-backend sync status (pending|running|ready|failed). Empty for xfs.
@@ -1138,7 +1210,7 @@ pub struct SnapshotListItem {
 pub struct RollbackRequest {
     #[serde(rename = "snapshotID")]
     pub snapshot_id: String,
-    /// CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog.
+    /// CoW backend (xfs | jfs | cubestor). Empty means Cubelet uses the snapshot catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 }
@@ -1489,6 +1561,11 @@ mod tests {
             allow_internet_access: None,
             network: None,
             end_at_status: None,
+            backend: None,
+            pause_snapshot_id: None,
+            pause_remote_status: None,
+            paused_retention_seconds: None,
+            expires_at: None,
         }
     }
 
@@ -1517,6 +1594,11 @@ mod tests {
             allow_internet_access: None,
             network: None,
             end_at_status: None,
+            backend: None,
+            pause_snapshot_id: None,
+            pause_remote_status: None,
+            paused_retention_seconds: None,
+            expires_at: None,
         }
     }
 
@@ -1550,6 +1632,49 @@ mod tests {
         }"#;
         let parsed: ListedSandbox = serde_json::from_str(body).unwrap();
         assert!(parsed.end_at.is_none());
+        assert!(parsed.paused_retention_seconds.is_none());
+        assert!(parsed.expires_at.is_none());
+    }
+
+    #[test]
+    fn paused_retention_fields_always_serialize_when_unset() {
+        for value in [
+            serde_json::to_value(listed(None)).unwrap(),
+            serde_json::to_value(detail(None)).unwrap(),
+        ] {
+            let obj = value
+                .as_object()
+                .expect("sandbox serializes as JSON object");
+            assert_eq!(
+                obj.get("pausedRetentionSeconds"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(obj.get("expiresAt"), Some(&serde_json::Value::Null));
+        }
+    }
+
+    #[test]
+    fn paused_retention_fields_round_trip_when_set() {
+        let expiry = ts(1_800_000_000);
+        let mut l = listed(None);
+        l.paused_retention_seconds = Some(3600);
+        l.expires_at = Some(expiry);
+        let lv = serde_json::to_value(&l).unwrap();
+        assert_eq!(lv["pausedRetentionSeconds"], 3600);
+        assert_eq!(lv["expiresAt"], "2027-01-15T08:00:00Z");
+        let l_parsed: ListedSandbox = serde_json::from_value(lv).unwrap();
+        assert_eq!(l_parsed.paused_retention_seconds, Some(3600));
+        assert_eq!(l_parsed.expires_at, Some(expiry));
+
+        let mut d = detail(None);
+        d.paused_retention_seconds = Some(86_400);
+        d.expires_at = Some(expiry);
+        let dv = serde_json::to_value(&d).unwrap();
+        assert_eq!(dv["pausedRetentionSeconds"], 86_400);
+        assert_eq!(dv["expiresAt"], "2027-01-15T08:00:00Z");
+        let d_parsed: SandboxDetail = serde_json::from_value(dv).unwrap();
+        assert_eq!(d_parsed.paused_retention_seconds, Some(86_400));
+        assert_eq!(d_parsed.expires_at, Some(expiry));
     }
 
     #[test]
@@ -1755,9 +1880,12 @@ mod tests {
     #[test]
     fn resume_and_connect_accept_omitted_never_and_positive_timeouts() {
         for timeout in [None, Some(-1), Some(60)] {
-            ConnectSandbox { timeout }
-                .validate()
-                .unwrap_or_else(|e| panic!("connect timeout={timeout:?} should be valid: {e}"));
+            ConnectSandbox {
+                timeout,
+                distribution_scope: None,
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("connect timeout={timeout:?} should be valid: {e}"));
             ResumedSandbox {
                 timeout,
                 auto_pause: false,
@@ -1775,7 +1903,8 @@ mod tests {
 
         for timeout in [0, -2] {
             assert!(ConnectSandbox {
-                timeout: Some(timeout)
+                timeout: Some(timeout),
+                distribution_scope: None,
             }
             .validate()
             .is_err());
@@ -1995,12 +2124,27 @@ mod tests {
     fn connect_sandbox_v2_flatten_preserves_timeout_and_memory() {
         let req: ConnectSandboxV2 = serde_json::from_value(serde_json::json!({
             "timeout": 300,
-            "memory": true
+            "memory": true,
+            "distributionScope": ["node-a", "10.0.0.2"]
         }))
         .expect("v2 connect request should deserialize through flatten");
 
         assert_eq!(req.memory, Some(true));
         assert_eq!(req.base.timeout, Some(300));
+        assert_eq!(
+            req.base.distribution_scope,
+            Some(vec!["node-a".to_string(), "10.0.0.2".to_string()])
+        );
+    }
+
+    #[test]
+    fn connect_sandbox_accepts_snake_case_distribution_scope() {
+        let req: ConnectSandbox = serde_json::from_value(serde_json::json!({
+            "distribution_scope": ["node-b"]
+        }))
+        .expect("connect request should accept snake_case distribution_scope");
+
+        assert_eq!(req.distribution_scope, Some(vec!["node-b".to_string()]));
     }
 
     #[test]
@@ -2020,6 +2164,40 @@ mod tests {
                 .map(String::as_str),
             Some("value")
         );
+    }
+
+    #[test]
+    fn new_sandbox_and_v2_accept_e2b_cpu_count_and_memory_mb() {
+        let v1: NewSandbox = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "cpuCount": 4,
+            "memoryMB": 4096
+        }))
+        .expect("v1 request with cpuCount/memoryMB should deserialize");
+        assert_eq!(v1.cpu, None);
+        assert_eq!(v1.cpu_count, Some(4));
+        assert_eq!(v1.memory, None);
+        assert_eq!(v1.memory_mb, Some(4096));
+
+        let v2: NewSandboxV2 = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "cpuCount": 8,
+            "memoryMB": 8192,
+            "autoPauseMemory": true
+        }))
+        .expect("v2 request with cpuCount/memoryMB should deserialize through flatten");
+        assert_eq!(v2.base.cpu_count, Some(8));
+        assert_eq!(v2.base.memory_mb, Some(8192));
+        assert_eq!(v2.auto_pause_memory, Some(true));
+
+        let snake: NewSandboxV2 = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "cpu_count": 2,
+            "memory_mb": 2048
+        }))
+        .expect("v2 request with snake_case cpu_count/memory_mb should deserialize");
+        assert_eq!(snake.base.cpu_count, Some(2));
+        assert_eq!(snake.base.memory_mb, Some(2048));
     }
 
     #[test]
@@ -2231,6 +2409,15 @@ pub struct TemplateDetail {
     pub aliases: Vec<String>,
 }
 
+/// One extra /etc/hosts entry supplied when creating a template.
+#[derive(Debug, Deserialize, ToSchema, Clone)]
+pub struct TemplateHost {
+    /// Address written into /etc/hosts.
+    pub ip: String,
+    /// Names that resolve to `ip`.
+    pub hostnames: Vec<String>,
+}
+
 /// Body for POST /templates (create from image).
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct CreateTemplateRequest {
@@ -2307,6 +2494,11 @@ pub struct CreateTemplateRequest {
     /// Container DNS nameservers.
     #[serde(default)]
     pub dns: Option<Vec<String>>,
+    /// Extra /etc/hosts entries for sandboxes created from this template.
+    /// Each entry is an address plus the names that resolve to it. Cubelet
+    /// writes them at start; they are not stored in the rootfs image.
+    #[serde(default)]
+    pub hosts: Option<Vec<TemplateHost>>,
     /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
     /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
     /// domain limited to one port and protocol (`host:port:tcp`,
@@ -2329,7 +2521,11 @@ pub struct CreateTemplateRequest {
     /// Omitted or null defaults to true on CubeMaster.
     #[serde(rename = "with_cube_ca", default)]
     pub with_cube_ca: Option<bool>,
-    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+    /// Configure application CA environment defaults when CA baking is enabled.
+    /// False keeps CA baking without automatic runtime environment variables.
+    #[serde(rename = "with_cube_ca_env", default)]
+    pub with_cube_ca_env: Option<bool>,
+    /// CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "cubestor").
     /// Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
     #[serde(rename = "backend", default)]
     pub backend: Option<String>,
@@ -2458,6 +2654,9 @@ pub struct TemplateBuildStatus {
     pub status: String,
     pub progress: i32,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub diagnostics: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Default, ToSchema)]

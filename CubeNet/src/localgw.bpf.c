@@ -14,6 +14,11 @@
 #include "tcp.h"
 #include "tcp_reset.h"
 
+/* Internal Cubelet probe sockets set this mark (see cubevs.h); probes must not
+ * refresh sandbox idle activity. Defined here so only localgw embeds it. */
+const volatile __u32 cube_probe_mark_mask = 0xFFFF0000u;
+const volatile __u32 cube_probe_mark = 0xCE030000u;
+
 /* Update a cube-dev TCP reply before DNAT rewrites the sandbox-assigned
  * destination to mvm_inner_ip.
  *
@@ -21,7 +26,8 @@
  * delivered via cubegw0, no outer SNAT). A stale session is reset back to the
  * sender and removed. Anything else is non-blocking and returns 0.
  */
-static __always_inline int update_l7_session_from_cubedev(struct __sk_buff *skb)
+static __always_inline int update_l7_session_from_cubedev(struct __sk_buff *skb,
+							  __be16 *listen_port)
 {
 	struct session_key key = {};
 	struct nat_session *sess;
@@ -32,8 +38,8 @@ static __always_inline int update_l7_session_from_cubedev(struct __sk_buff *skb)
 
 	if (!__pull_headers(skb, &l2, &l3, &l4))
 		return 0;
-	if (l3->protocol != IPPROTO_TCP)
-		return 0;
+	if (!(l3->frag_off & IP_FRAG_OFF_MASK))
+		*listen_port = l4->dest;
 
 	key.src_ip = l3->saddr;
 	key.dst_ip = l3->daddr;
@@ -53,6 +59,7 @@ static __always_inline int update_l7_session_from_cubedev(struct __sk_buff *skb)
 	      sess->node_ifindex == cubegw0_ifindex))
 		return 0;
 
+	*listen_port = 0;
 	if (session_is_stale(sess)) {
 		update_metrics(sess->vm_ip, skb->len, SANDBOX_METRIC_INGRESS,
 			      SANDBOX_METRIC_DROP);
@@ -72,7 +79,10 @@ static __always_inline int update_l7_session_from_cubedev(struct __sk_buff *skb)
 SEC("tc")
 int from_envoy(struct __sk_buff *skb)
 {
-	__u32 *ifindex, daddr;
+	__u32 *ifindex, target, daddr;
+	struct mvm_meta *meta = NULL;
+	struct mvm_port port = {};
+	bool mapped = false;
 	struct ethhdr *l2;
 	struct iphdr *l3;
 	long err;
@@ -83,7 +93,7 @@ int from_envoy(struct __sk_buff *skb)
 
 	/* A stale (pre-rollback) L7 or node-local session gets its RST reflected
 	 * to the sender; stop before delivering the reply to the guest. */
-	ret = update_l7_session_from_cubedev(skb);
+	ret = update_l7_session_from_cubedev(skb, &port.listen_port);
 	if (ret)
 		return ret;
 
@@ -121,10 +131,20 @@ int from_envoy(struct __sk_buff *skb)
 	ifindex = bpf_map_lookup_elem(&mvmip_to_ifindex, &daddr);
 	if (!ifindex)
 		return TC_ACT_SHOT;
+	target = *ifindex;
+	if (port.listen_port &&
+	    !(cube_probe_mark != 0 &&
+	      (skb->mark & cube_probe_mark_mask) == cube_probe_mark)) {
+		port.ifindex = target;
+		meta = bpf_map_lookup_elem(&ifindex_to_mvmmeta, &target);
+		/* The reverse mapping can already describe a re-IP'd TAP. */
+		if (meta && meta->ip == daddr)
+			mapped = bpf_map_lookup_elem(&local_port_mapping, &port) != NULL;
+	}
 
 	update_metrics(daddr, skb->len, SANDBOX_METRIC_INGRESS,
 		      SANDBOX_METRIC_FORWARDED);
-	return bpf_redirect(*ifindex, 0);
+	return redirect_inbound(skb, target, mapped ? meta : NULL);
 }
 
 char __license[] SEC("license") = "Dual BSD/GPL";

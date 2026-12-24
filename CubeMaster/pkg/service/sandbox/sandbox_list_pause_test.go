@@ -23,10 +23,20 @@ import (
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+func TestListRetainsUnconfirmedResumeWithoutInventingHost(t *testing.T) {
+	rec := &pausesnap.Record{SandboxID: "sb", SnapshotID: "snap", NodeID: "origin", NodeIP: "127.0.0.1", Status: pausesnap.StatusResuming}
+	rows := applyPauseBindings(t.Context(), nil, []*pausesnap.Record{rec}, pauseBindingMerge{appendMissing: true})
+	require.Len(t, rows, 1)
+	require.Equal(t, int32(cubebox.ContainerState_CONTAINER_UNKNOWN), rows[0].Status)
+	require.Equal(t, pausesnap.StatusResuming, rows[0].PauseStatus)
+	require.Empty(t, rows[0].HostIP)
+	require.Empty(t, rows[0].HostID)
+}
+
 func TestApplyPauseBindingsEnrichesScannedRow(t *testing.T) {
 	pausedAt := time.Now().Add(-time.Minute)
 	items := []*types.SandboxBriefData{
-		{SandboxID: "sb-1", Status: 5, HostID: "node-a", Backend: constants.SnapshotBackendS3, CreateAt: 42, EndAt: 1234},
+		{SandboxID: "sb-1", Status: 5, HostID: "node-a", Backend: constants.SnapshotBackendJFS, CreateAt: 42, EndAt: 1234},
 	}
 
 	got := applyPauseBindings(t.Context(), items, []*pausesnap.Record{{
@@ -34,7 +44,7 @@ func TestApplyPauseBindingsEnrichesScannedRow(t *testing.T) {
 		SnapshotID:   "snap-1",
 		NodeID:       "node-a",
 		Status:       pausesnap.StatusReady,
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 		UpdatedAt:    pausedAt,
 	}}, pauseBindingMerge{appendMissing: true})
@@ -57,7 +67,7 @@ func TestApplyPauseBindingsAppendsRowMissingFromNodeScan(t *testing.T) {
 		NodeID:       "node-b",
 		NodeIP:       "10.0.0.2",
 		Status:       pausesnap.StatusReady,
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 		UpdatedAt:    pausedAt,
 	}}, pauseBindingMerge{appendMissing: true})
@@ -175,7 +185,7 @@ func TestApplyPauseBindingsSurfacesDeleteFailedLeftover(t *testing.T) {
 		SnapshotID:   "snap-stuck",
 		NodeID:       "node-c",
 		Status:       pausesnap.StatusDeleteFailed,
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 	}}, pauseBindingMerge{appendMissing: true})
 
@@ -297,7 +307,7 @@ func TestApplyPauseBindingsAppendsRowWithSpecIdentity(t *testing.T) {
 		SnapshotID:   "snap-spec",
 		NodeID:       "node-a",
 		Status:       pausesnap.StatusReady,
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 	}
 	got := applyPauseBindings(t.Context(), nil, []*pausesnap.Record{rec}, pauseBindingMerge{
@@ -310,7 +320,7 @@ func TestApplyPauseBindingsAppendsRowWithSpecIdentity(t *testing.T) {
 	require.Equal(t, int32(500), got[0].CPUMilli)
 	require.NotEmpty(t, got[0].VolumeMounts)
 	require.Zero(t, got[0].CreateAt)
-	require.Equal(t, constants.SnapshotBackendS3, got[0].Backend)
+	require.Equal(t, constants.SnapshotBackendJFS, got[0].Backend)
 	require.Equal(t, "snap-spec", got[0].Annotations[constants.CubeAnnotationPauseSnapshotID])
 }
 

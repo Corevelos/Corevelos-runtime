@@ -62,11 +62,37 @@ func readLifecycleEvent(t *testing.T, p *webhook.BufferedPublisher, kind string)
 	require.Empty(t, p.Events())
 }
 func createLifecycleFixture(t *testing.T, ctx context.Context, proxyErr error) *createSandboxContext {
+	if getTimeoutProvider() == nil {
+		SetTimeoutProvider(&mockTimeoutProvider{})
+		t.Cleanup(func() { SetTimeoutProvider(nil) })
+	}
 	old := setSandboxProxyMapFn
 	t.Cleanup(func() { setSandboxProxyMapFn = old })
 	setSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error { return proxyErr }
 	return &createSandboxContext{ctx: withCreateOriginRequest(ctx, lifecycleSpec()), selectHost: &node.Node{IP: "127.0.0.1", InsID: "node"}, masterRsp: &types.CreateCubeSandboxRes{Ret: &types.Ret{RetCode: -1}, ExtInfo: map[string]string{}}, cubeletReq: &cubebox.RunCubeSandboxRequest{InstanceType: "cubebox"}, cubeletRsp: &cubebox.RunCubeSandboxResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}, SandboxID: "sb", SandboxIP: "10.0.0.2"}}
 }
+func TestNodeCreateDistinguishesPolicyAndSpecErrors(t *testing.T) {
+	p := getTimeoutProvider()
+	SetTimeoutProvider(&mockTimeoutProvider{})
+	t.Cleanup(func() { SetTimeoutProvider(p) })
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"spec", errors.New("spec unavailable"), int(errorcode.ErrorCode_Success)},
+		{"policy", ErrIdlePolicyWrite, int(errorcode.ErrorCode_DBError)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := createLifecycleFixture(t, context.Background(), nil)
+			patch := gomonkey.ApplyFunc(runAfterCreateSandboxSuccessHook, func(context.Context, string, string, string, *types.CreateCubeSandboxReq) error { return tc.err })
+			defer patch.Reset()
+			c.dealSuccResult()
+			require.Equal(t, tc.want, c.masterRsp.Ret.RetCode)
+		})
+	}
+}
+
 func TestInternalCreateResultDoesNotPublish(t *testing.T) {
 	for _, scenario := range []string{"success", "proxy-error", "cancel-wins", "spec-warning"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -115,7 +141,7 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 	if failure != "real-store" {
 		p.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) { return "snap", nil })
 		p.ApplyFunc(pausesnap.MarkFailed, func(context.Context, string, string, string) {})
-		p.ApplyFunc(pausesnap.Complete, func(context.Context, string, string, string, string, string, []string, string) error {
+		p.ApplyFunc(pausesnap.Complete, func(context.Context, string, string, string, string, string, []string) error {
 			if failure == "complete" {
 				return errors.New("complete")
 			}
@@ -144,14 +170,13 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 		}
 		return rsp, nil
 	})
-	p.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
 	oldStrip := stripSandboxProxyDialFieldsFn
 	t.Cleanup(func() { stripSandboxProxyDialFieldsFn = oldStrip })
 	stripSandboxProxyDialFieldsFn = func(context.Context, string, string, string) (bool, error) { return false, nil }
 	return p
 }
 func TestPauseLocalBoundary(t *testing.T) {
-	for _, backend := range []string{"xfs", "s3"} {
+	for _, backend := range []string{"xfs", "jfs"} {
 		for _, failure := range []string{"", "node", "timeout", "nil", "nil-ret", "complete"} {
 			t.Run(backend+failure, func(t *testing.T) {
 				p := lifecycleBuffer(t)
@@ -187,12 +212,17 @@ func patchResumeDependencies(t *testing.T, failure string) {
 		}
 		require.Equal(t, want, cleanupCalls)
 	})
-	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
-		return &pausesnap.Record{SnapshotID: "snap", Status: "READY", NodeIP: "127.0.0.1", Backend: "xfs"}, nil
-	})
+	db := webhooktest.SnapshotDB(t)
+	pausesnap.Init(db)
+	t.Cleanup(func() { pausesnap.Init(nil) })
+	require.NoError(t, db.Create(&models.PauseSnapshotRecord{SandboxID: "sb", SnapshotID: "snap", Status: pausesnap.StatusReady, NodeID: "node", NodeIP: "127.0.0.1", Backend: "xfs"}).Error)
+	oldProvider := getTimeoutProvider()
+	SetTimeoutProvider(&resumeTimeoutProvider{})
+	t.Cleanup(func() { SetTimeoutProvider(oldProvider) })
 	p.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) { return lifecycleSpec(), nil })
-	p.ApplyFunc(cubelet.Create, func(ctx context.Context, _ string, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
+	p.ApplyFunc(cubelet.CreatePrepared, func(ctx context.Context, _ string, req *cubebox.RunCubeSandboxRequest, reserve func() error) (*cubebox.RunCubeSandboxResponse, error) {
 		require.NoError(t, ctx.Err())
+		require.NoError(t, reserve())
 		if failure == "node" {
 			return nil, errors.New("node")
 		}
@@ -200,7 +230,7 @@ func patchResumeDependencies(t *testing.T, failure string) {
 		if failure == "identity" {
 			id = "wrong"
 		}
-		return &cubebox.RunCubeSandboxResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}, SandboxID: id, SandboxIP: "10.0.0.1"}, nil
+		return &cubebox.RunCubeSandboxResponse{RequestID: req.RequestID, Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}, SandboxID: id, SandboxIP: "10.0.0.1"}, nil
 	})
 	p.ApplyFunc(refreshProxyMapAfterResume, func(context.Context, string, string, string, *cubebox.RunCubeSandboxResponse) error {
 		if failure == "proxy" {
@@ -215,8 +245,6 @@ func patchResumeDependencies(t *testing.T, failure string) {
 		return nil
 	})
 	p.ApplyFunc(pausesnap.CleanupPauseSnapshot, func(context.Context, string, string, string, string) error { return errors.New("warn-only cleanup") })
-	p.ApplyFunc(pausesnap.Delete, func(context.Context, string) error { return errors.New("warn-only binding") })
-	p.ApplyFunc(runAfterUpdateSandboxSuccessHook, func(context.Context, string, string, string, string) {})
 }
 func TestResumeFinalBoundary(t *testing.T) {
 	for _, failure := range []string{"", "node", "identity", "proxy", "purge"} {
@@ -242,7 +270,7 @@ func TestPauseResumeRuntimeHTTP(t *testing.T) {
 	c := createLifecycleFixture(t, context.Background(), nil)
 	c.dealSuccResult()
 	t.Run("pause", func(t *testing.T) {
-		patchPauseDependencies(t, "", "s3")
+		patchPauseDependencies(t, "", "jfs")
 		rsp := pauseSandbox(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, "", "127.0.0.1")
 		require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
 	})
@@ -293,19 +321,18 @@ func (p *resumeTimeoutProvider) RefreshTimeout(ctx context.Context, _ string, _ 
 	return 100, nil
 }
 func (p *resumeTimeoutProvider) LookupEndAt(context.Context, string) (int64, error) { return 0, nil }
-func TestResumeTimeoutOrigin(t *testing.T) {
-	p := &resumeTimeoutProvider{}
-	old := getTimeoutProvider()
-	SetTimeoutProvider(p)
-	defer SetTimeoutProvider(old)
-	ctx := context.Background()
-	for _, value := range []int{0, 5, -1} {
-		v := value
-		publishUpdateTimeout(ctx, &types.UpdateRequest{Action: "resume", SandboxID: "sb", Timeout: &v})
+func (p *resumeTimeoutProvider) LookupDeadlines(_ context.Context, ids []string) (map[string]DeadlineInfo, error) {
+	out := make(map[string]DeadlineInfo, len(ids))
+	for _, id := range ids {
+		out[id] = DeadlineInfo{Found: true, TimeoutSeconds: types.TimeoutPtr(60)}
 	}
-	publishUpdateTimeout(ctx, &types.UpdateRequest{Action: "resume", SandboxID: "sb"})
-	require.Equal(t, []webhook.Origin{webhook.OriginLifecycle, webhook.OriginLifecycle}, p.seen)
-	require.Equal(t, webhook.OriginLifecycle, webhook.OriginFromContext(ctx))
+	return out, nil
+}
+func (p *resumeTimeoutProvider) LookupIdlePolicies(context.Context, []string) (map[string]IdlePolicy, error) {
+	return map[string]IdlePolicy{}, nil
+}
+func (p *resumeTimeoutProvider) UpgradeIdlePolicy(context.Context, string) (IdlePolicy, error) {
+	return IdlePolicy{}, nil
 }
 func TestFailoverEnqueuesOrigin(t *testing.T) {
 	if webhooktest.Isolated(t) {
@@ -330,7 +357,7 @@ func TestPauseResumeNotificationFailureIsolation(t *testing.T) {
 		c.dealSuccResult()
 		require.Equal(t, int(errorcode.ErrorCode_Success), c.masterRsp.Ret.RetCode)
 		t.Run("pause", func(t *testing.T) {
-			patchPauseDependencies(t, "", "s3")
+			patchPauseDependencies(t, "", "jfs")
 			rsp := pauseSandbox(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, "", "127.0.0.1")
 			require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
 		})
@@ -348,7 +375,7 @@ func TestUpdateDetachedCancellationAndResumeTimeout(t *testing.T) {
 			t.Run(action, func(t *testing.T) {
 				buffer := lifecycleBuffer(t)
 				if action == "pause" {
-					patchPauseDependencies(t, "", "s3")
+					patchPauseDependencies(t, "", "jfs")
 				} else {
 					patchResumeDependencies(t, "")
 				}
@@ -378,7 +405,7 @@ func TestUpdateDetachedCancellationAndResumeTimeout(t *testing.T) {
 					kind = webhook.TypeResumed
 				}
 				readLifecycleEvent(t, buffer, kind)
-				if action == "resume" && timeout != nil && *timeout != 0 {
+				if action == "resume" {
 					require.Equal(t, []webhook.Origin{webhook.OriginLifecycle}, provider.seen)
 				} else {
 					require.Empty(t, provider.seen)
@@ -395,7 +422,7 @@ func TestPauseDuplicateAndUploadResult(t *testing.T) {
 			pausesnap.Init(db)
 			defer pausesnap.Init(nil)
 			p := lifecycleBuffer(t)
-			patchPauseDependencies(t, "real-store", "s3")
+			patchPauseDependencies(t, "real-store", "jfs")
 			req := &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}
 			first := pauseSandbox(context.Background(), req, "", "127.0.0.1")
 			require.Equal(t, int(errorcode.ErrorCode_Success), first.Ret.RetCode)
@@ -407,7 +434,7 @@ func TestPauseDuplicateAndUploadResult(t *testing.T) {
 			require.NotEqual(t, int(errorcode.ErrorCode_Success), again.Ret.RetCode)
 			require.Contains(t, again.Ret.RetMsg, "already has pause snapshot")
 			require.Len(t, p.Events(), 1)
-			webhooktest.ReconcileUpload(t, db, constants.PauseSnapshotTableName, row.SnapshotID, terminal, p)
+			webhooktest.ReconcileUpload(t, db, constants.PauseSnapshotTableName, row.SnapshotID, terminal, p, 1)
 			readLifecycleEvent(t, p, webhook.TypePaused)
 		})
 	}
@@ -418,7 +445,7 @@ func TestPauseTimeoutHealingDoesNotPublish(t *testing.T) {
 	pausesnap.Init(db)
 	defer pausesnap.Init(nil)
 	p := lifecycleBuffer(t)
-	row := &models.PauseSnapshotRecord{SnapshotID: "snap-timeout", SandboxID: "sb", NodeID: "node", NodeIP: "127.0.0.1", InstanceType: "cubebox", Backend: "s3", Status: "FAILED", LastError: "rpc error: code = DeadlineExceeded desc = context deadline exceeded"}
+	row := &models.PauseSnapshotRecord{SnapshotID: "snap-timeout", SandboxID: "sb", NodeID: "node", NodeIP: "127.0.0.1", InstanceType: "cubebox", Backend: "jfs", Status: "FAILED", LastError: "rpc error: code = DeadlineExceeded desc = context deadline exceeded"}
 	require.NoError(t, db.Create(row).Error)
 	rec, err := pausesnap.GetBySandbox(context.Background(), "sb")
 	require.NoError(t, err)

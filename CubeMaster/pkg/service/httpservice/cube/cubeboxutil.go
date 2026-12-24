@@ -16,9 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
@@ -37,12 +34,13 @@ import (
 )
 
 var (
-	resolveSnapshotReadyNodeScopeFn = templatecenter.ResolveSnapshotReadyNodeScope
-	resolveSnapshotReadyReplicaFn   = templatecenter.ResolveSnapshotReadyReplica
-	resolveTemplateReadyReplicaFn   = templatecenter.ResolveTemplateReadyReplica
-	getSnapshotRestoreSourceFn      = templatecenter.GetSnapshotRestoreSource
-	decideRestorePlacementFn        = restoreplace.Decide
-	ensureSnapshotReadyForNewUseFn  = templatecenter.EnsureSnapshotReadyForNewUse
+	resolveSnapshotReadyNodeScopeFn       = templatecenter.ResolveSnapshotReadyNodeScope
+	resolveSnapshotReadyReplicaFn         = templatecenter.ResolveSnapshotReadyReplica
+	resolveTemplateReadyReplicaFn         = templatecenter.ResolveTemplateReadyReplica
+	resolveSharedCommittedTemplateScopeFn = templatecenter.ResolveSharedCommittedTemplateScope
+	getSnapshotRestoreSourceFn            = templatecenter.GetSnapshotRestoreSource
+	decideRestorePlacementFn              = restoreplace.Decide
+	ensureSnapshotReadyForNewUseFn        = templatecenter.EnsureSnapshotReadyForNewUse
 )
 
 func getCubeboxReqTemplate() (*types.CreateCubeSandboxReq, error) {
@@ -97,7 +95,7 @@ func dealCubeboxReqTemplateByLocalConfig(ctx context.Context, reqInOut *types.Cr
 	}
 
 	sandbox.CopyTemplateRestartFields(templateReq, reqInOut)
-	log.G(ctx).Infof("Successfully dealCubeboxReqTemplateByLocalConfig: %s", utils.InterfaceToString(reqInOut))
+	log.G(ctx).Infof("Successfully dealCubeboxReqTemplateByLocalConfig: %s", sandbox.SafePrintCreateCubeSandboxReq(reqInOut))
 	return nil
 }
 
@@ -273,6 +271,14 @@ func applySnapshotTemplateAnnotationsAndLabels(reqIn, reqOut *types.CreateCubeSa
 	selected, bound := reqOut.Annotations[key]
 	requested := maps.Clone(reqOut.Labels)
 	maps.DeleteFunc(requested, func(k, _ string) bool { return !webhook.IsUserMetadataKey(k) })
+	// Snapshot memory contains the source environment. Preserve those values
+	// for matching memory restores and later cold starts, while explicit new
+	// values (including empty strings) take precedence. Never mutate the source.
+	if len(reqIn.CreateTimeEnvVars) > 0 {
+		envs := maps.Clone(reqIn.CreateTimeEnvVars)
+		maps.Copy(envs, reqOut.CreateTimeEnvVars)
+		reqOut.CreateTimeEnvVars = envs
+	}
 	applyTemplateAnnotationsAndLabels(reqIn, reqOut)
 	delete(reqOut.Annotations, key)
 	if bound {
@@ -286,6 +292,7 @@ func applySnapshotTemplateAnnotationsAndLabels(reqIn, reqOut *types.CreateCubeSa
 
 //go:noinline
 func applyTemplateAnnotationsAndLabels(reqIn *types.CreateCubeSandboxReq, reqOut *types.CreateCubeSandboxReq) {
+	sandbox.StripUntrustedRuntimeCAAnnotations(reqOut)
 	if reqIn.Annotations != nil {
 		if reqOut.Annotations == nil {
 			reqOut.Annotations = make(map[string]string)
@@ -434,10 +441,10 @@ func isContainerReqWhiteTag(tag string) bool {
 
 //go:noinline
 func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) (err error) {
-	ctx, span := telemetry.Start(ctx, telemetry.SpanCreateTemplate)
-	defer func() {
-		telemetry.End(span, err)
-	}()
+	// Also cover the cold-start compatibility path that does not merge a template.
+	sandbox.StripUntrustedRuntimeCAAnnotations(reqInOut)
+	ctx, endTemplate := telemetry.Stage(ctx, telemetry.SpanCreateTemplate)
+	defer func() { endTemplate(err) }()
 
 	hasRootfsSize := strings.TrimSpace(reqInOut.RootfsSize) != ""
 	if reqInOut.InstanceType != cubebox.InstanceType_cubebox.String() {
@@ -525,21 +532,21 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		return errors.New("templateID is empty")
 	}
 	stageStart := time.Now()
-	requestCtx, requestSpan := telemetry.Start(ctx, telemetry.SpanTemplateRequest,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	requestCtx, endRequest := telemetry.Stage(ctx, telemetry.SpanTemplateRequest,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	templateReq, err := templatecenter.GetTemplateRequest(requestCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveRequest, time.Since(stageStart))
-	telemetry.End(requestSpan, err)
+	endRequest(err)
 	if err != nil {
 		return fmt.Errorf("failed to get template param from store: %w", err)
 	}
 	constants.NormalizeAppSnapshotAnnotations(templateReq.Annotations)
 	stageStart = time.Now()
-	kindCtx, kindSpan := telemetry.Start(ctx, telemetry.SpanTemplateKind,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	kindCtx, endKind := telemetry.Stage(ctx, telemetry.SpanTemplateKind,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	templateKind, err := templatecenter.GetTemplateKind(kindCtx, templateID)
 	templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveKind, time.Since(stageStart))
-	telemetry.End(kindSpan, err)
+	endKind(err)
 	if err != nil {
 		return fmt.Errorf("failed to resolve template kind: %w", err)
 	}
@@ -553,7 +560,6 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 			templateReq,
 			reqInOut.RootfsSize,
 			0,
-			effectiveCreateStorageBackend(templateReq),
 		)
 		if err != nil {
 			return err
@@ -563,14 +569,13 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	stageStart = time.Now()
 	if shared || skipTemplateLocalityReady(ctx, templateID) {
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
-		trace.SpanFromContext(ctx).SetAttributes(
-			attribute.Bool(telemetry.AttrLocalitySkipped, true))
+		telemetry.SetAttrs(ctx, telemetry.Bool(telemetry.AttrLocalitySkipped, true))
 	} else {
-		localityCtx, localitySpan := telemetry.Start(ctx, telemetry.SpanTemplateLocality,
-			trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+		localityCtx, endLocality := telemetry.Stage(ctx, telemetry.SpanTemplateLocality,
+			telemetry.Str(telemetry.AttrTemplateID, templateID))
 		err = templatecenter.EnsureTemplateLocalityReady(localityCtx, templateID, reqInOut.InstanceType)
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveLocality, time.Since(stageStart))
-		telemetry.End(localitySpan, err)
+		endLocality(err)
 		if err != nil {
 			return fmt.Errorf("template %s is not ready on any healthy node: %w", templateID, err)
 		}
@@ -585,11 +590,11 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		resolved.Kind = templateKind
 	}
 	bindStart := time.Now()
-	_, bindSpan := telemetry.Start(ctx, telemetry.SpanTemplateBind,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
+	_, endBind := telemetry.Stage(ctx, telemetry.SpanTemplateBind,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
 	defer func() {
 		templatecenter.ReportResolveStageMetric(ctx, constants.ActionTemplateResolveBind, time.Since(bindStart))
-		telemetry.End(bindSpan, err)
+		endBind(err)
 	}()
 	if isSnapshot {
 		pinToOrigin := snapshotRestoreHasRawHostMount(reqInOut, templateReq)
@@ -608,7 +613,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		}
 	}
 	if log.IsDebug() {
-		log.G(ctx).Debugf("getTemplateParam success:%s", utils.InterfaceToString(templateReq))
+		log.G(ctx).Debugf("getTemplateParam success:%s", sandbox.SafePrintCreateCubeSandboxReq(templateReq))
 	} else {
 		log.G(ctx).Infof("getTemplateParam success:template=%s %s", templateID, summarizeTemplateRequest(templateReq))
 	}
@@ -670,7 +675,7 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 	}
 	sandbox.CopyTemplateRestartFields(templateReq, reqInOut)
 	if log.IsDebug() {
-		log.G(ctx).Debugf("dealCubeboxCreateReqWithTemplateCenter success:%s", utils.InterfaceToString(reqInOut))
+		log.G(ctx).Debugf("dealCubeboxCreateReqWithTemplateCenter success:%s", sandbox.SafePrintCreateCubeSandboxReq(reqInOut))
 	} else {
 		log.G(ctx).Infof("dealCubeboxCreateReqWithTemplateCenter success:template=%s %s", templateID, summarizeTemplateRequest(reqInOut))
 	}
@@ -949,15 +954,10 @@ func bindSnapshotCreateReplicaWithPlan(ctx context.Context, snapshotID string, r
 		if src.Mode.IsFsOnly() {
 			pinToOrigin = false
 		}
-		backend := strings.TrimSpace(src.Backend)
-		if backend == "" {
-			backend = effectiveCreateStorageBackend(templateReq)
-		}
 		resizePlan, err := sandbox.ResolveRootfsResizePlan(
 			templateReq,
 			reqInOut.RootfsSize,
 			src.RootfsSizeBytesAtSnapshot,
-			backend,
 		)
 		if err != nil {
 			return nil, sandbox.RootfsResizePlan{}, err
@@ -977,7 +977,6 @@ func bindSnapshotCreateReplicaWithPlan(ctx context.Context, snapshotID string, r
 		templateReq,
 		reqInOut.RootfsSize,
 		0,
-		effectiveCreateStorageBackend(templateReq),
 	)
 	if err != nil {
 		return nil, sandbox.RootfsResizePlan{}, err
@@ -986,10 +985,10 @@ func bindSnapshotCreateReplicaWithPlan(ctx context.Context, snapshotID string, r
 }
 
 // fromSnapshotPlacement pins FromSnap to the snapshot origin unless the
-// package is S3 remote-ready and may leave that node. XFS / not-ready S3
-// must not call Decide: after a Master restart the heartbeat cache is
-// empty and Decide would fail even though the snapshot row already has
-// OriginNodeIP.
+// package is shared-remote-ready and may leave that node. XFS and not-ready
+// shared backends must not call Decide: after a Master restart the heartbeat
+// cache is empty and Decide would fail even though the snapshot row already
+// has OriginNodeIP.
 func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *types.CreateCubeSandboxReq, src *templatecenter.RestoreSource, instanceType string, reqRes *selctx.RequestResource, pinToOrigin bool) (*restoreplace.Placement, error) {
 	if src == nil {
 		return nil, fmt.Errorf("snapshot %s: restore source is nil", snapshotID)
@@ -1013,7 +1012,7 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 		kind = restoreplace.FilesystemColdBoot
 	}
 	return decideRestorePlacementFn(ctx, restoreplace.Input{
-		SourceMachineType:   nodemeta.NodeMachineType(src.OriginNodeID, src.OriginNodeIP),
+		SourceMachineType:   nodemeta.ResolveSourceMachineType(src.OriginNodeID, src.OriginNodeIP, src.OriginMachineType),
 		SnapshotID:          src.SnapshotID,
 		Backend:             src.Backend,
 		RemoteStatus:        src.RemoteStatus,
@@ -1066,17 +1065,8 @@ func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID stri
 	if b := strings.TrimSpace(src.Backend); b != "" {
 		reqInOut.Annotations[constants.CubeAnnotationStorageBackend] = b
 	}
-	if constants.IsS3Backend(src.Backend) {
-		if raw := strings.TrimSpace(src.ExportUUIDs); raw != "" {
-			reqInOut.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs] = raw
-		}
-	}
-
 	if placement.CrossNode {
 		reqInOut.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
-		if constants.IsS3Backend(src.Backend) {
-			reqInOut.Annotations[constants.CubeAnnotationSnapshotCrossNode] = "true"
-		}
 		if resolved := templateResolveResultFromContext(ctx); resolved != nil {
 			resolved.ChosenReplica = templatecenter.ReplicaStatus{
 				NodeID:       placement.NodeID,
@@ -1139,32 +1129,30 @@ func bindSnapshotCreateReplicaLocal(ctx context.Context, snapshotID string, reqI
 	return nil
 }
 
-// bindAppSnapshotTemplateReplica selects a node to host a new sandbox
-// restored from an AppSnapshot template. Only the logical id annotation is
-// carried on the request (set upstream by applyTemplateAnnotationsAndLabels);
-// cubelet resolves memory_vol/memory_kind/rootfs_vol from its local catalog
-// keyed by CubeAnnotationAppSnapshotTemplateID. v5: the legacy physical
-// memory_vol/memory_kind annotation keys no longer exist as constants.
-//
-// A shared jfs template has one replica, the node that built it. Any node
-// can create from it, so the replica only supplies component versions and
-// the scheduler may place the sandbox on a node without a local copy.
+// bindAppSnapshotTemplateReplica verifies a template has a ready replica and
+// marks shared-remote templates as non-local. Per-node / per-variant component
+// versions are injected after scheduling selects the target host.
 func bindAppSnapshotTemplateReplica(ctx context.Context, templateID string, reqInOut *types.CreateCubeSandboxReq, shared bool) error {
 	preferredNodeID := preferredDistributionNodeID(reqInOut)
 	if shared {
 		preferredNodeID = ""
 	}
-	replica, err := resolveTemplateReadyReplicaFn(ctx, templateID, preferredNodeID)
-	if err != nil {
+	if _, err := resolveTemplateReadyReplicaFn(ctx, templateID, preferredNodeID); err != nil {
 		return fmt.Errorf("template %s has no bindable ready replica: %w", templateID, err)
 	}
 	if reqInOut.Annotations == nil {
 		reqInOut.Annotations = map[string]string{}
 	}
 	if shared {
+		compatibleScope, scoped, err := resolveSharedCommittedTemplateScopeFn(ctx, templateID, reqInOut.InstanceType, reqInOut.DistributionScope)
+		if err != nil {
+			return err
+		}
+		if scoped {
+			reqInOut.DistributionScope = compatibleScope
+		}
 		reqInOut.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal] = "true"
 	}
-	injectReplicaComponentVersionAnnotations(reqInOut.Annotations, replica)
 	return nil
 }
 
