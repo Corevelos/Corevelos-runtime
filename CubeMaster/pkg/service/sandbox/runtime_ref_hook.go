@@ -123,3 +123,48 @@ func runAfterCreateSandboxSuccessHook(ctx context.Context, sandboxID, hostID, ho
 	}
 	return result
 }
+
+// UpdateSandboxSuccessHook is invoked after a sandbox pause / resume succeeds.
+// Corevelos metering uses it to record pause/resume transitions for both
+// manual API calls and node-local idle pause/wake; it must not fail the update.
+type UpdateSandboxSuccessHook func(ctx context.Context, sandboxID, instanceType, action, requestID string)
+
+var (
+	updateHooksMu sync.RWMutex
+	updateHooks   []UpdateSandboxSuccessHook
+)
+
+// RegisterAfterUpdateSandboxSuccessHook appends a hook to the update chain.
+func RegisterAfterUpdateSandboxSuccessHook(hook UpdateSandboxSuccessHook) {
+	if hook == nil {
+		return
+	}
+	updateHooksMu.Lock()
+	updateHooks = append(updateHooks, hook)
+	updateHooksMu.Unlock()
+}
+
+// ResetAfterUpdateSandboxSuccessHooks clears every registered update hook.
+// Test-only helper.
+func ResetAfterUpdateSandboxSuccessHooks() {
+	updateHooksMu.Lock()
+	updateHooks = nil
+	updateHooksMu.Unlock()
+}
+
+func runAfterUpdateSandboxSuccessHook(ctx context.Context, sandboxID, instanceType, action, requestID string) {
+	updateHooksMu.RLock()
+	hooks := append([]UpdateSandboxSuccessHook(nil), updateHooks...)
+	updateHooksMu.RUnlock()
+
+	for _, h := range hooks {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.G(ctx).Warnf("afterUpdateSandboxSuccess hook panicked: %v", r)
+				}
+			}()
+			h(ctx, sandboxID, instanceType, action, requestID)
+		}()
+	}
+}

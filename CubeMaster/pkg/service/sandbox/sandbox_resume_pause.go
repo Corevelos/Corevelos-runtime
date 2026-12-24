@@ -188,6 +188,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	if pauseNeedsRemoteStatusWatch(req.Backend) {
 		remotestatus.WatchPause(ctx, snapID, nodeID, hostIP, req.Backend)
 	}
+	runAfterUpdateSandboxSuccessHook(ctx, req.SandboxID, req.InstanceType, "pause", req.RequestID)
 	if lifecyclePublisher.EnabledFor(webhook.TypePaused) {
 		fields.PauseMode = "full"
 		lifecyclePublisher.Publish(webhook.TypePaused, req.SandboxID, template, fields)
@@ -1033,6 +1034,7 @@ func finishResume(ctx context.Context, rsp *types.Res, req *types.UpdateRequest,
 		rsp.Ret.RetMsg = "sandbox resumed but binding finalization is unconfirmed"
 		return rsp
 	}
+	runAfterUpdateSandboxSuccessHook(ctx, req.SandboxID, req.InstanceType, "resume", req.RequestID)
 
 	if proxyErr != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterInternalError)
