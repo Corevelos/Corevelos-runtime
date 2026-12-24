@@ -6,23 +6,24 @@ name: Corevelos Runtime Release
 #   1. Complete One-Click release bundle (`cube-sandbox-one-click-<version>-amd64.tar.gz`)
 #      containing all compiled Corevelos-runtime binaries (cubemaster, cubelet, cube-api,
 #      cubeops, templatecenter, ops-agent, cube-agent, cube-init, containerd-shim-cube-rs,
-#      cube-runtime, cubestorcli, s3lvol, cubevsmapdump, cube-volume-s3) + embedded
+#      cube-runtime, cubestorcli, cubevsmapdump, cube-volume-s3, JuiceFS 1.4.2) + embedded
 #      cubedb migrations (including metering plane tables), reusing pinned upstream
 #      TencentCloud/CubeSandbox kernel & guest-image assets from deploy/release-assets.yaml.
-#   2. Forked runtime container images pushed to GHCR:
-#        - ghcr.io/corevelos/corevelos-runtime/cube-lifecycle-manager:<version>
+#   2. Forked runtime container images pushed to GHCR (upstream v0.9.1 removed
+#      cube-lifecycle-manager and CubeS3lvol, so neither is built or shipped):
 #        - ghcr.io/corevelos/corevelos-runtime/cube-egress:<version>
 #        - ghcr.io/corevelos/corevelos-runtime/cube-proxy:<version>
+#        - ghcr.io/corevelos/corevelos-runtime/cubestord:<version>
 #   3. GitHub Release on Corevelos/Corevelos-runtime with bundle + SHA256SUMS.
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. v0.9.0-corevelos.1)'
+        description: 'Release version tag (e.g. v0.9.1-corevelos.1)'
         required: true
         type: string
-        default: 'v0.9.0-corevelos.1'
+        default: 'v0.9.1-corevelos.1'
       build_arm64:
         description: 'Also build arm64 bundle and images (in addition to amd64)'
         required: false
@@ -36,14 +37,9 @@ on:
         options:
           - 'full'
           - 'go-core'
-      skip_s3lvol:
-        description: 'Skip optional SPDK s3lvol target (Corevelos uses Cubestor/JuiceFS)'
-        required: false
-        type: boolean
-        default: true
   push:
     tags:
-      - 'corevelos-v*'
+      - 'v*-corevelos.*'
 
 concurrency:
   group: corevelos-release-${{ inputs.version || github.ref_name }}
@@ -111,9 +107,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - component: cube-lifecycle-manager
-            context: cube-lifecycle-manager
-            dockerfile: cube-lifecycle-manager/Dockerfile
           - component: cube-egress
             context: CubeEgress
             dockerfile: CubeEgress/Dockerfile
@@ -284,7 +277,6 @@ jobs:
         run: |
           set -euo pipefail
           CUBE_BUILD_TIME="$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
-          ONE_CLICK_SKIP_S3LVOL="${{ inputs.skip_s3lvol == false && '0' || '1' }}" \
             ./deploy/one-click/build-release-bundle-builder.sh
           make builder-run \
             BUILDER_IMAGE="${BUILDER_IMAGE}" \
@@ -389,10 +381,14 @@ jobs:
           cat > release-notes.md <<EOF
           # Corevelos Runtime ${VERSION}
 
-          Built from commit \`${GITHUB_SHA}\` (upstream CubeSandbox master + Corevelos multi-tenant metering, physical FIEMAP storage measurement, network attribution, and hard runtime enforcement).
+          Built from commit \`${GITHUB_SHA}\` (upstream CubeSandbox master at v0.9.1 + post-release fixes, with Corevelos multi-tenant metering, physical FIEMAP storage measurement, network attribution, and hard runtime enforcement).
+
+          ## Upgrade Notes
+          - Upstream v0.9.1 removed **CubeS3lvol (`backend=s3`)** and **CubeLifecycleManager** (auto-pause/auto-resume is now node-local). The bundle no longer ships \`s3lvol\` or the lifecycle-manager image; existing \`backend=s3\` resources must be deleted and recreated on \`cubestor\`/\`jfs\`.
+          - \`CUBE_SANDBOX_CUBE_PROXY_IMAGE\` is required on control hosts during upgrade.
+          - Upgrading a node that still has the legacy lifecycle-manager executor requires \`ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED=1\` after stopping/removing it (the command below includes the confirmation).
 
           ## Container Images (GHCR)
-          - \`ghcr.io/${REPO_LOWER}/cube-lifecycle-manager:${VERSION}\`
           - \`ghcr.io/${REPO_LOWER}/cube-egress:${VERSION}\`
           - \`ghcr.io/${REPO_LOWER}/cube-proxy:${VERSION}\`
           - \`ghcr.io/${REPO_LOWER}/cubestord:${VERSION}\`
@@ -402,7 +398,7 @@ jobs:
           gh release download ${VERSION} -R ${GITHUB_REPOSITORY} -p "cube-sandbox-one-click-${VERSION}-amd64.tar.gz"
           tar xzf cube-sandbox-one-click-${VERSION}-amd64.tar.gz
           cd cube-sandbox-one-click-${VERSION}-amd64
-          sudo CUBE_SANDBOX_CUBE_LCM_IMAGE="ghcr.io/${REPO_LOWER}/cube-lifecycle-manager:${VERSION}" \
+          sudo ONE_CLICK_CONFIRM_LIFECYCLE_DRAINED=1 \
                CUBE_SANDBOX_CUBE_EGRESS_IMAGE="ghcr.io/${REPO_LOWER}/cube-egress:${VERSION}" \
                CUBE_SANDBOX_CUBE_PROXY_IMAGE="ghcr.io/${REPO_LOWER}/cube-proxy:${VERSION}" \
                CUBE_CUBESTOR_CUBESTORD_IMAGE="ghcr.io/${REPO_LOWER}/cubestord:${VERSION}" \

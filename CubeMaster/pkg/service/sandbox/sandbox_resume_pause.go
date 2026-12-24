@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/metering"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
@@ -583,6 +584,15 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 			RetCode: int(errorcode.ErrorCode_Success),
 			RetMsg:  errorcode.ErrorCode_Success.String(),
 		},
+	}
+	// Central Corevelos enforcement point: manual Update and node-local idle
+	// wake both funnel through here. Keep pause-lock/freeze/hard-lifetime
+	// checks ahead of any pause-binding mutation so no resume path bypasses
+	// the metering plane (e.g. CubeProxy cold-route wake after CLM removal).
+	if blockErr := metering.CheckResumeAllowed(ctx, req.SandboxID); blockErr != nil {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_Conflict)
+		rsp.Ret.RetMsg = blockErr.Error()
+		return rsp
 	}
 	rec, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
 	if err != nil {

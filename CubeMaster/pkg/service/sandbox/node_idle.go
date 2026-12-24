@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/metering"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
@@ -284,6 +285,14 @@ func WakeIdleSandbox(ctx context.Context, id, token string) int {
 		}
 		if !canWakeWithToken(access, token) {
 			status = http.StatusForbidden
+			return nil
+		}
+		// Enforce Corevelos tenant pause-lock / freeze / hard-lifetime rules
+		// before any wake resume. Without this gate, the node-local idle wake
+		// path would bypass the metering checks that guard manual resumes.
+		if blockErr := metering.CheckResumeAllowed(ctx, id); blockErr != nil {
+			log.G(ctx).Warnf("idle wake blocked sandbox=%s: %v", id, blockErr)
+			status = http.StatusConflict
 			return nil
 		}
 		if noBinding {
