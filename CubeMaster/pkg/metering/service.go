@@ -49,7 +49,7 @@ type NodeTarget struct {
 }
 
 // LifecycleMetaSync synchronizes pause-lock status into the shared Redis
-// lifecycle metadata so cube-lifecycle-manager immediately blocks auto-resume.
+// lifecycle metadata; the metering DB pause_locked state is authoritative for resume checks.
 type LifecycleMetaSync interface {
 	SetPauseLocked(ctx context.Context, sandboxID string, locked bool) error
 }
@@ -813,7 +813,7 @@ func (s *Service) SetSandboxEnforcement(ctx context.Context, sandboxID string, r
 }
 
 // PauseLockSandbox locks a sandbox against auto-resume & manual resume, syncs
-// the lock to CLM, and pauses it if currently running.
+// the pause lock to shared lifecycle metadata/DB, and pauses it if currently running.
 func (s *Service) PauseLockSandbox(ctx context.Context, sandboxID, reason string) (*SandboxStateRow, error) {
 	if s == nil || s.store == nil {
 		return nil, errors.New("metering service unavailable")

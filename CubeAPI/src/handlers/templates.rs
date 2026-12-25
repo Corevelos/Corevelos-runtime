@@ -18,7 +18,7 @@ use crate::{
         ApiError, CreateTemplateRequest, ListTemplatesQuery, RebuildTemplateRequest,
         SetTemplateAliasRequest, TemplateAliasLookupResponse, TemplateBuildJob,
         TemplateBuildStatus, TemplateCompatAdoptResponseView, TemplateCompatMatrixView,
-        TemplateDetail, TemplateSummary,
+        TemplateDetail, TemplateSummary, validate_storage_backend,
     },
     state::AppState,
 };
@@ -152,6 +152,7 @@ pub async fn create_template(
     State(state): State<AppState>,
     Json(body): Json<CreateTemplateRequest>,
 ) -> AppResult<impl IntoResponse> {
+    validate_storage_backend(body.backend.as_deref()).map_err(AppError::BadRequest)?;
     let job = state.services.templates.create_template(body).await?;
     Ok((StatusCode::ACCEPTED, Json(job)))
 }

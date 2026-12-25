@@ -14,7 +14,7 @@ use crate::{
     error::AppResult,
     models::{
         normalize_request, ApiError, CreateSnapshotRequest, ListSnapshotsQuery, RollbackRequest,
-        SnapshotInfo,
+        SnapshotInfo, validate_storage_backend,
     },
     state::AppState,
 };
@@ -44,6 +44,7 @@ pub async fn create_snapshot(
 ) -> AppResult<impl IntoResponse> {
     tracing::debug!(sandbox_id = %sandbox_id, name = ?body.name, mode = ?body.mode, "create_snapshot");
 
+    validate_storage_backend(body.backend.as_deref()).map_err(AppError::BadRequest)?;
     let mode = normalize_request(body.mode.as_deref(), body.memory, body.keep_memory)
         .map_err(|e| AppError::BadRequest(e.message()))?;
     let info: SnapshotInfo = state
@@ -143,6 +144,7 @@ pub async fn rollback_sandbox(
         "rollback_sandbox"
     );
 
+    validate_storage_backend(body.backend.as_deref()).map_err(AppError::BadRequest)?;
     let resp = state
         .services
         .snapshots

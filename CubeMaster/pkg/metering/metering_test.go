@@ -434,7 +434,7 @@ func TestEnforcementPauseLockHardLifetimeAndTenantStop(t *testing.T) {
 		OccurredAt: now,
 	})
 
-	// 1. Pause-lock sbx-b -> pauses VM, syncs lock to CLM, blocks CheckResumeAllowed
+	// 1. Pause-lock sbx-b -> pauses VM, syncs lock to shared metadata/DB, blocks CheckResumeAllowed
 	lockedRow, err := svc.PauseLockSandbox(ctx, "sbx-b", "wallet_exhausted")
 	if err != nil {
 		t.Fatalf("PauseLockSandbox: %v", err)

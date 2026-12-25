@@ -18,7 +18,7 @@ use crate::{
         ExposedPortEndpoint, ForkRequest, ForkResult, ListSandboxesQuery, ListSandboxesV2Query,
         NewSandbox, NewSandboxV2, RefreshRequest, ResumedSandbox, Sandbox, SandboxDetail,
         SandboxLogsQuery, SandboxLogsV2Query, SandboxLogsV2Response, SetTimeoutRequest,
-        UpdateSandboxNetworkRequest,
+        UpdateSandboxNetworkRequest, validate_storage_backend,
     },
     state::AppState,
 };
@@ -249,6 +249,7 @@ pub async fn create_sandbox(
     State(state): State<AppState>,
     Json(body): Json<NewSandbox>,
 ) -> AppResult<impl IntoResponse> {
+    validate_storage_backend(body.backend.as_deref()).map_err(AppError::BadRequest)?;
     let template_id = body.template_id.clone();
     let timeout = body.timeout;
     state

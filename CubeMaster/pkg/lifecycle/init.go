@@ -42,10 +42,10 @@ func Init(ctx context.Context) error {
 	return nil
 }
 
-// SetPauseLocked updates the pause_locked flag on a sandbox's shared Redis
-// idle policy metadata while preserving its existing policy_id and all other
-// fields. The node-local idle wake path reads this flag (in addition to the
-// metering DB check) so a pause-locked sandbox cannot be auto-resumed.
+// SetPauseLocked mirrors the pause_locked flag into a sandbox's shared Redis
+// idle policy metadata (preserving existing policy_id/other fields) for
+// compatibility and observability. Resume/wake authorization is owned by the
+// metering DB pause_locked state (`CheckResumeAllowed`), not this copy.
 func SetPauseLocked(ctx context.Context, sandboxID string, locked bool) error {
 	store := getDefaultStore()
 	if store == nil || store.doer == nil || sandboxID == "" {

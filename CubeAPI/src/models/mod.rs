@@ -1227,6 +1227,29 @@ pub struct RollbackResponse {
     pub status: String,
 }
 
+/// Validate a client-requested CoW storage backend before it reaches
+/// CubeMaster/Cubelet. CubeS3lvol (`s3`) was removed in v0.9.1, so accepting
+/// it and silently falling back to xfs would hide a broken request.
+pub fn validate_storage_backend(backend: Option<&str>) -> Result<(), String> {
+    let Some(value) = backend.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    if matches!(value, "xfs" | "jfs" | "cubestor") {
+        return Ok(());
+    }
+    if value.eq_ignore_ascii_case("s3") {
+        return Err(
+            "storage backend \"s3\" (CubeS3lvol) was removed in CubeSandbox v0.9.1; \
+             use xfs, jfs or cubestor and recreate legacy s3 templates/snapshots"
+                .to_string(),
+        );
+    }
+    Err(format!(
+        "unsupported storage backend \"{value}\": expected xfs, jfs or cubestor \
+         (CubeS3lvol/s3 was removed in v0.9.1)"
+    ))
+}
+
 /// Response for DELETE /templates/{templateID} when the target is a snapshot.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct DeleteSnapshotResponse {
@@ -3019,4 +3042,33 @@ pub struct ExposedPortEndpoint {
     pub host_port: Option<i32>,
     #[serde(rename = "sandboxIP", skip_serializing_if = "Option::is_none")]
     pub sandbox_ip: Option<String>,
+}
+
+#[cfg(test)]
+mod storage_backend_validation_tests {
+    use super::validate_storage_backend;
+
+    #[test]
+    fn accepts_supported_and_omitted_backends() {
+        assert!(validate_storage_backend(None).is_ok());
+        assert!(validate_storage_backend(Some("")).is_ok());
+        assert!(validate_storage_backend(Some(" xfs ")).is_ok());
+        assert!(validate_storage_backend(Some("jfs")).is_ok());
+        assert!(validate_storage_backend(Some("cubestor")).is_ok());
+    }
+
+    #[test]
+    fn rejects_removed_s3_with_migration_guidance() {
+        let err = validate_storage_backend(Some("s3")).unwrap_err();
+        assert!(err.contains("was removed in CubeSandbox v0.9.1"), "{err}");
+        assert!(err.contains("xfs, jfs or cubestor"), "{err}");
+        assert!(validate_storage_backend(Some("S3")).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_backends() {
+        let err = validate_storage_backend(Some("ext4")).unwrap_err();
+        assert!(err.contains("unsupported storage backend"), "{err}");
+        assert!(err.contains("xfs, jfs or cubestor"), "{err}");
+    }
 }

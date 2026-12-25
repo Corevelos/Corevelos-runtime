@@ -69,7 +69,7 @@ Upstream CubeSandbox is a fast, capable MicroVM engine, while running a producti
 | **Hardware Isolation** | Every sandbox runs in its own KVM MicroVM with a dedicated OS kernel (built on Cloud Hypervisor / Kata Containers) and eBPF isolation (`CubeVS`). |
 | **Fast Boot & Density** | Snapshot/CoW cloning (`CubeCoW`), resource pooling, sub-100ms snapshots/rollbacks, and automatic pause/resume (`AutoPause`/`AutoResume`). |
 | **Network & Egress Security** | Kernel-level eBPF traffic isolation paired with `CubeEgress` L7 domain filtering, access auditing, and credential injection so secrets stay outside the guest. |
-| **Storage & Volumes** | Local XFS reflink CoW storage, cross-node S3/JuiceFS snapshot/volume support, and filesystem-only snapshot modes. |
+| **Storage & Volumes** | Local XFS reflink CoW storage, shared `cubestor`/`jfs` CoW backends backed by S3-compatible object storage or JuiceFS (the old `s3` VM backend was removed in v0.9.1), the separate S3-compatible volume plugin, and filesystem-only snapshot modes. |
 | **E2B-Compatible Surface** | Compatible REST and proxy layers (`CubeAPI` & `CubeProxy`), drop-in SDK adapters, and Kubernetes/bare-metal/PVM deployment tooling. |
 
 > [!NOTE]
