@@ -71,18 +71,18 @@ type CreateRecord struct {
 
 // ServiceOptions configures a metering Service.
 type ServiceOptions struct {
-	Source                string
-	CollectionInterval    time.Duration
-	EnforcementInterval   time.Duration
-	WebhookPushInterval   time.Duration
-	NodeMeteringPort      int
-	NodeMeteringToken     string
-	NodeFetchTimeout      time.Duration
-	Store                 *Store
-	Operator              SandboxOperator
-	MetaSync              LifecycleMetaSync
-	NodeFetcher           NodeTelemetryFetcher
-	Now                   func() time.Time
+	Source              string
+	CollectionInterval  time.Duration
+	EnforcementInterval time.Duration
+	WebhookPushInterval time.Duration
+	NodeMeteringPort    int
+	NodeMeteringToken   string
+	NodeFetchTimeout    time.Duration
+	Store               *Store
+	Operator            SandboxOperator
+	MetaSync            LifecycleMetaSync
+	NodeFetcher         NodeTelemetryFetcher
+	Now                 func() time.Time
 }
 
 // Service owns real-time metering, durable CloudEvents, fleet truth, and
@@ -171,7 +171,8 @@ func (s *Service) Store() *Store {
 }
 
 // StartBackground launches the telemetry collector, hard-max-lifetime enforcer,
-// and durable webhook delivery worker until ctx is cancelled.
+// pause-lock reconciler, and durable webhook delivery worker until ctx is
+// cancelled.
 func (s *Service) StartBackground(ctx context.Context) {
 	if s == nil || s.store == nil {
 		return
@@ -181,6 +182,9 @@ func (s *Service) StartBackground(ctx context.Context) {
 	})
 	go s.runLoop(ctx, s.opts.EnforcementInterval, func(c context.Context) {
 		_ = s.EnforceHardDeadlinesOnce(c)
+	})
+	go s.runLoop(ctx, s.opts.EnforcementInterval, func(c context.Context) {
+		_ = s.ReconcilePauseLocksOnce(c)
 	})
 	go s.runLoop(ctx, s.opts.WebhookPushInterval, func(c context.Context) {
 		_ = s.webhookPush.DeliverPendingOnce(c)
@@ -870,6 +874,64 @@ func (s *Service) PauseLockSandbox(ctx context.Context, sandboxID, reason string
 		},
 	}, "sandbox", sandboxID)
 	return row, nil
+}
+
+// ReconcilePauseLocksOnce retries the pause for pause-locked sandboxes whose
+// state is still active (running/resuming/pausing) because the initial pause
+// failed or was cancelled. The lock is never dropped: a failing pause leaves
+// the row locked and is retried on the next background pass; a successful retry
+// transitions the row to paused (preserving the original reason and timestamp)
+// and records a reconciled pause_locked enforcement event.
+func (s *Service) ReconcilePauseLocksOnce(ctx context.Context) int {
+	if s == nil || s.store == nil || s.opts.Operator == nil {
+		return 0
+	}
+	rows, err := s.store.ListPauseLockedUnpausedSandboxes(ctx)
+	if err != nil {
+		return 0
+	}
+	reconciled := 0
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := s.opts.Operator.PauseSandbox(ctx, row.SandboxID, row.InstanceType); err != nil {
+			// Keep the pause-lock so resume stays blocked; retry next pass.
+			continue
+		}
+		now := s.now().UTC()
+		updated, rErr := s.store.GetSandboxState(ctx, row.SandboxID)
+		if rErr == nil && updated.State == StatePaused {
+			row = *updated
+		} else {
+			row.State = StatePaused
+			row.PausedAt = &now
+			row.LastTransitionAt = now
+			if err := s.store.UpsertSandboxState(ctx, &row); err != nil {
+				continue
+			}
+		}
+		_, _, _ = s.store.AppendEvent(ctx, CloudEvent{
+			ID:            BuildEnforcementEventID(ScopeSandbox, row.SandboxID, "pause_locked", now),
+			Source:        s.opts.Source,
+			Type:          TypeEnforcementApplied,
+			Subject:       row.Subject,
+			Time:          now,
+			CubeSandboxID: row.SandboxID,
+			CubeTenantID:  row.TenantID,
+			CubeProjectID: row.ProjectID,
+			Data: map[string]any{
+				"action":            "pause_locked",
+				"sandbox_id":        row.SandboxID,
+				"state":             row.State,
+				"pause_locked":      true,
+				"pause_lock_reason": row.PauseLockReason,
+				"reconciled":        true,
+			},
+		}, "sandbox", row.SandboxID)
+		reconciled++
+	}
+	return reconciled
 }
 
 // UnlockSandbox removes a pause-lock so manual or auto-resume can proceed.

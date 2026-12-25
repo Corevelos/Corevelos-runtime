@@ -216,6 +216,14 @@ ok, exit = pcall(backend.resolve_backend, "other-host", "3000")
 assert(not ok and exit.exec == "@grpc_lua_error")
 assert(ngx.var.cube_grpc_status == "14")
 assert(ngx.var.cube_grpc_message == "The%20sandbox%20is%20running%20but%20port%20is%20not%20open")
+
+-- A pause-lock/freeze/hard-deadline conflict maps to gRPC FAILED_PRECONDITION.
+local utils = require "utils"
+local ok_conflict, exit_conflict = pcall(function() utils:respond_conflict() end)
+assert(not ok_conflict and exit_conflict.exec == "@grpc_lua_error",
+    "gRPC conflict must use @grpc_lua_error")
+assert(ngx.var.cube_grpc_status == "9", "409 must map to gRPC FAILED_PRECONDITION")
+assert(ngx.var.cube_grpc_message == "conflict", "gRPC conflict message must be stable")
 ngx.var.cube_ingress_protocol = nil
 
 -- Redis transport failures remain 503.

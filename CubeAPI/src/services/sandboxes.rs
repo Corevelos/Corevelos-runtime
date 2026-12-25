@@ -3366,6 +3366,70 @@ mod tests {
         assert_eq!(sandbox.sandbox_id, "sbx-1");
     }
 
+    // A metering pause-lock / tenant freeze / hard-deadline refusal from
+    // CubeMaster (130409 with sandbox_pause_locked) must surface as a 409
+    // lifecycle conflict on /connect, never as a retryable 503 and without
+    // applying a timeout to the paused sandbox.
+    #[tokio::test]
+    async fn connect_maps_pause_lock_conflict_to_409_without_timeout() {
+        let timeouts = Arc::new(Mutex::new(0usize));
+        let t = timeouts.clone();
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async { sandbox_detail_envelope(5) }),
+                )
+                .route(
+                    "/cube/sandbox/update",
+                    post(|| async {
+                        ret_envelope(
+                            RET_CODE_CONFLICT,
+                            "sandbox_pause_locked: workspace pause-locked",
+                        )
+                    }),
+                )
+                .route(
+                    "/cube/sandbox/timeout",
+                    post(move || {
+                        let t = t.clone();
+                        async move {
+                            *t.lock().await += 1;
+                            ret_envelope(0, "ok")
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let err = service
+            .connect_sandbox("sbx-1", Some(60), None)
+            .await
+            .expect_err("pause-locked connect must be refused");
+        match &err {
+            AppError::Conflict(message) => {
+                assert!(
+                    message.contains("sandbox_pause_locked"),
+                    "conflict must preserve the pause-lock reason, got {message}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert_eq!(err.into_response().status(), StatusCode::CONFLICT);
+        assert_eq!(
+            *timeouts.lock().await,
+            0,
+            "a refused connect must not apply a timeout"
+        );
+
+        let resume_err = service
+            .resume_sandbox("sbx-1", None)
+            .await
+            .expect_err("pause-locked resume must be refused");
+        assert_eq!(resume_err.into_response().status(), StatusCode::CONFLICT);
+        assert_eq!(*timeouts.lock().await, 0);
+    }
+
     // CubeMaster returns MasterParamsError (130400) when the request itself is
     // rejected — e.g. a host-mount hostPath outside allowed_host_mount_prefixes.
     // templates::map_err already treats it as 400 via is_params_error(); the sandbox

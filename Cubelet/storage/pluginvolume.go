@@ -96,6 +96,15 @@ func (l *local) volumePluginBaseDir() string {
 	return defaultVolumePluginBaseDir
 }
 
+// VolumePluginBaseDir exposes the configured plugin-volume parent directory
+// to sibling Cubelet plugins (the metering storage probe scans this root).
+func (l *local) VolumePluginBaseDir() string {
+	if l == nil {
+		return ""
+	}
+	return l.volumePluginBaseDir()
+}
+
 // validateHostPathUnderBase enforces the Cubelet requirement that a plugin's
 // returned host_path is an absolute path located strictly inside baseDir.
 func validateHostPathUnderBase(hostPath, baseDir string) error {

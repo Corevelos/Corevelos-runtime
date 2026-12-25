@@ -303,6 +303,12 @@ local function wake_or_not_found(ins_id, container_port, after_wake)
         if res and res.status == 403 then
             return utils:respond_forbidden()
         end
+        -- WakeIdleSandbox answers 409 when metering pause-lock, tenant freeze
+        -- or a hard deadline rejects the wake. Keep that non-retryable conflict
+        -- instead of turning it into a 503 + Retry-After retry loop.
+        if res and res.status == 409 then
+            return utils:respond_conflict()
+        end
         if not res or res.status ~= 502 then
             ngx.header["Retry-After"] = "2"
             return utils:respond_unavailable()

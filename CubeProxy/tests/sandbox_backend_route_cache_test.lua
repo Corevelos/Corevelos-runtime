@@ -298,4 +298,15 @@ resumed = nil
 host, port, status = resolve(sid)
 assert(status == 403 and wakes == 6, "Master denial on a missing route must propagate")
 
+-- A pause-lock/freeze/hard-deadline wake conflict is a deliberate 409, never a
+-- retryable 503: no Retry-After may be attached to it.
+wake_status = 409
+ngx.header["Retry-After"] = nil
+response_body = nil
+host, port, status = resolve(sid)
+assert(status == 409 and host == nil and wakes == 7,
+    "wake lifecycle conflict must surface as 409, got " .. tostring(status))
+assert(response_body == '{"error":"conflict"}', "unexpected 409 body: " .. tostring(response_body))
+assert(ngx.header["Retry-After"] == nil, "a lifecycle conflict must not advertise Retry-After")
+
 print("sandbox_backend route cache tests passed")

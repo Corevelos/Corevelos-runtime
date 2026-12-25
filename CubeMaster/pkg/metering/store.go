@@ -366,6 +366,22 @@ func (s *Store) ListActiveSandboxes(ctx context.Context) ([]SandboxStateRow, err
 	return rows, err
 }
 
+// ListPauseLockedUnpausedSandboxes returns pause-locked sandboxes whose state
+// still claims active compute (running/resuming/pausing). Those rows need a
+// retried pause when the initial PauseLockSandbox pause failed or was cancelled;
+// already-paused and terminated locked rows are excluded.
+func (s *Store) ListPauseLockedUnpausedSandboxes(ctx context.Context) ([]SandboxStateRow, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("metering store: db is nil")
+	}
+	var rows []SandboxStateRow
+	err := s.db.WithContext(ctx).
+		Where("pause_locked = ? AND state IN ?", true, []string{StateRunning, StateResuming, StatePausing}).
+		Order("sandbox_id ASC").
+		Find(&rows).Error
+	return rows, err
+}
+
 // ListActiveSandboxesByTenant returns all non-terminated sandboxes owned by a
 // tenant (and optional project).
 func (s *Store) ListActiveSandboxesByTenant(ctx context.Context, tenantID, projectID string) ([]SandboxStateRow, error) {

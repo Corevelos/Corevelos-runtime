@@ -164,6 +164,15 @@ func init() {
 			}
 			if cfg.VolumeMountsRoot != "" {
 				storageCfg.VolumeMountsRoot = cfg.VolumeMountsRoot
+			} else if storagePlugin, err := ic.GetByID(constants.InternalPlugin, constants.StorageID.ID()); err == nil {
+				// Follow Cubelet's configured plugin-volume parent so custom
+				// layouts (e.g. local-dev base dirs) are measured instead of
+				// the built-in default path.
+				if provider, ok := storagePlugin.(interface{ VolumePluginBaseDir() string }); ok {
+					if base := strings.TrimSpace(provider.VolumePluginBaseDir()); base != "" {
+						storageCfg.VolumeMountsRoot = base
+					}
+				}
 			}
 			if cfg.HostDirMountsRoot != "" {
 				storageCfg.HostDirMountsRoot = cfg.HostDirMountsRoot

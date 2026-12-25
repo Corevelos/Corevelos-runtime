@@ -15,6 +15,7 @@ local GRPC_STATUS = {
     [400] = 3,  -- INVALID_ARGUMENT
     [403] = 7,  -- PERMISSION_DENIED
     [404] = 5,  -- NOT_FOUND
+    [409] = 9,  -- FAILED_PRECONDITION (lifecycle/pause-lock conflict)
     [502] = 14, -- UNAVAILABLE
     [503] = 14, -- UNAVAILABLE
 }
@@ -23,6 +24,7 @@ local GRPC_MESSAGE = {
     [400] = "bad request",
     [403] = "forbidden",
     [404] = "not found",
+    [409] = "conflict",
     [502] = "bad gateway",
     [503] = "unavailable",
 }
@@ -97,6 +99,12 @@ end
 
 function _M.respond_forbidden(self)
     self:respond_with(403, '{"error":"forbidden"}')
+end
+
+-- A lifecycle refusal (pause-lock, tenant freeze or hard-deadline) is a
+-- deliberate 409 conflict, not a retryable gateway outage.
+function _M.respond_conflict(self)
+    self:respond_with(409, '{"error":"conflict"}')
 end
 
 function _M.respond_not_found(self)

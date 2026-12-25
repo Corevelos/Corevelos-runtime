@@ -40,23 +40,28 @@ func newTestStore(t *testing.T) *Store {
 }
 
 type fakeOperator struct {
-	mu          sync.Mutex
-	paused      []string
-	killed      map[string]string // sandboxID -> reason
-	nodes       []NodeTarget
-	failKillFor map[string]error
+	mu           sync.Mutex
+	paused       []string
+	killed       map[string]string // sandboxID -> reason
+	nodes        []NodeTarget
+	failKillFor  map[string]error
+	failPauseFor map[string]error
 }
 
 func newFakeOperator() *fakeOperator {
 	return &fakeOperator{
-		killed:      make(map[string]string),
-		failKillFor: make(map[string]error),
+		killed:       make(map[string]string),
+		failKillFor:  make(map[string]error),
+		failPauseFor: make(map[string]error),
 	}
 }
 
 func (f *fakeOperator) PauseSandbox(_ context.Context, sandboxID, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.failPauseFor[sandboxID]; err != nil {
+		return err
+	}
 	f.paused = append(f.paused, sandboxID)
 	return nil
 }
@@ -122,8 +127,8 @@ func TestLifecycleTruthIdempotencyAndOSSFormats(t *testing.T) {
 	}
 	// Duplicate replay of exact same event timestamp must be idempotent (no dup row)
 	if err := svc.RecordCreate(ctx, CreateRecord{
-		SandboxID: "sbx-1",
-		Metadata:  map[string]string{"corevelos.owner": "user_abc"},
+		SandboxID:  "sbx-1",
+		Metadata:   map[string]string{"corevelos.owner": "user_abc"},
 		OccurredAt: now,
 	}); err != nil {
 		t.Fatalf("duplicate RecordCreate: %v", err)
@@ -398,6 +403,142 @@ func TestTelemetryEpochDeltasPauseImagesAndBlindNodes(t *testing.T) {
 	hsMap := ce2.Data["host_sandbox"].(map[string]any)
 	if uint64(hsMap["cpu_usage_delta_ns"].(float64)) != 800_000_000 {
 		t.Errorf("host cpu_usage_delta_ns = %v, want 800000000", hsMap["cpu_usage_delta_ns"])
+	}
+}
+
+func countSandboxEvents(t *testing.T, svc *Service, ctx context.Context, sandboxID string) int {
+	t.Helper()
+	resp, err := svc.QueryEvents(ctx, EventQuery{SandboxID: sandboxID, Limit: 500})
+	if err != nil {
+		t.Fatalf("QueryEvents(%s): %v", sandboxID, err)
+	}
+	return len(resp.Events)
+}
+
+func TestPauseLockReconcileAfterPauseFailure(t *testing.T) {
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
+	op := newFakeOperator()
+	meta := &fakeMetaSync{}
+	svc := NewService(ServiceOptions{
+		Store:    st,
+		Operator: op,
+		MetaSync: meta,
+		Now:      func() time.Time { return now },
+	})
+	ctx := context.Background()
+	const id = "sbx-locked-running"
+	if err := svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: id, InstanceType: "cubebox", CPUMilli: 1000, MemoryMB: 512,
+		Metadata:   map[string]string{"corevelos.owner": "tenant-1"},
+		OccurredAt: now,
+	}); err != nil {
+		t.Fatalf("RecordCreate: %v", err)
+	}
+
+	// 1. Pause fails during PauseLockSandbox: lock remains installed while the
+	// row still says running.
+	op.failPauseFor[id] = errors.New("cubelet pause failed")
+	row, err := svc.PauseLockSandbox(ctx, id, "wallet_exhausted")
+	if err == nil {
+		t.Fatalf("PauseLockSandbox should report the failed pause")
+	}
+	if row == nil || !row.PauseLocked || row.State != StateRunning {
+		t.Fatalf("failed pause must leave the row locked+running, got %+v", row)
+	}
+	if row.PauseLockedAt == nil {
+		t.Fatalf("failed pause must keep pause_locked_at set")
+	}
+	lockedAt := *row.PauseLockedAt
+	if meta.locked[id] != true {
+		t.Fatalf("pause lock must stay mirrored to shared metadata")
+	}
+	var blocked *EnforcementBlockedError
+	if err := svc.CheckResumeAllowed(ctx, id); !errors.As(err, &blocked) || blocked.Code != "sandbox_pause_locked" {
+		t.Fatalf("failed pause must still block resume, got %v", err)
+	}
+
+	// 2. Reconcile while pause still fails: nothing changes, lock stays.
+	before := countSandboxEvents(t, svc, ctx, id)
+	if n := svc.ReconcilePauseLocksOnce(ctx); n != 0 {
+		t.Fatalf("ReconcilePauseLocksOnce with failing pause = %d, want 0", n)
+	}
+	rows, err := st.ListPauseLockedUnpausedSandboxes(ctx)
+	if err != nil || len(rows) != 1 || rows[0].SandboxID != id {
+		t.Fatalf("locked running row must remain a reconcile candidate: rows=%+v err=%v", rows, err)
+	}
+	if got, _ := st.GetSandboxState(ctx, id); got == nil || got.State != StateRunning || !got.PauseLocked {
+		t.Fatalf("failing reconcile must not clear lock or state: %+v", got)
+	}
+
+	// 3. Next pass succeeds: paused, locked reason/timestamp preserved, one
+	// reconciled enforcement event, and no longer a candidate.
+	delete(op.failPauseFor, id)
+	if n := svc.ReconcilePauseLocksOnce(ctx); n != 1 {
+		t.Fatalf("ReconcilePauseLocksOnce after recovery = %d, want 1", n)
+	}
+	paused, err := st.GetSandboxState(ctx, id)
+	if err != nil || paused.State != StatePaused || !paused.PauseLocked ||
+		paused.PauseLockReason != "wallet_exhausted" ||
+		paused.PauseLockedAt == nil || !paused.PauseLockedAt.Equal(lockedAt) {
+		t.Fatalf("reconciled row lost state/lock details: %+v err=%v", paused, err)
+	}
+	if after := countSandboxEvents(t, svc, ctx, id); after != before+1 {
+		t.Fatalf("reconcile event count = %d, want %d", after, before+1)
+	}
+	if n := svc.ReconcilePauseLocksOnce(ctx); n != 0 {
+		t.Fatalf("paused locked row must not reconcile twice, got %d", n)
+	}
+	if rows, _ := st.ListPauseLockedUnpausedSandboxes(ctx); len(rows) != 0 {
+		t.Fatalf("paused row must leave reconcile candidates: %+v", rows)
+	}
+	if err := svc.CheckResumeAllowed(ctx, id); !errors.As(err, &blocked) || blocked.Code != "sandbox_pause_locked" {
+		t.Fatalf("reconciled pause-lock must still block resume, got %v", err)
+	}
+
+	// 4. Unlock restores resume.
+	if _, err := svc.UnlockSandbox(ctx, id); err != nil {
+		t.Fatalf("UnlockSandbox: %v", err)
+	}
+	if err := svc.CheckResumeAllowed(ctx, id); err != nil {
+		t.Fatalf("unlocked sandbox must pass CheckResumeAllowed: %v", err)
+	}
+}
+
+func TestSetEnforcementPauseLockOnRunningIsReconciled(t *testing.T) {
+	st := newTestStore(t)
+	now := time.Date(2026, 12, 25, 4, 10, 0, 0, time.UTC)
+	op := newFakeOperator()
+	svc := NewService(ServiceOptions{
+		Store: st, Operator: op, Now: func() time.Time { return now },
+	})
+	ctx := context.Background()
+	const id = "sbx-enforced-running"
+	if err := svc.RecordCreate(ctx, CreateRecord{
+		SandboxID: id, InstanceType: "cubebox", OccurredAt: now,
+	}); err != nil {
+		t.Fatalf("RecordCreate: %v", err)
+	}
+	locked := true
+	row, err := svc.SetSandboxEnforcement(ctx, id, EnforcementUpdateRequest{
+		PauseLocked: &locked, PauseLockReason: "admin_lock",
+	})
+	if err != nil {
+		t.Fatalf("SetSandboxEnforcement: %v", err)
+	}
+	if !row.PauseLocked || row.State != StateRunning {
+		t.Fatalf("enforcement update alone leaves a running locked row: %+v", row)
+	}
+	if n := svc.ReconcilePauseLocksOnce(ctx); n != 1 {
+		t.Fatalf("ReconcilePauseLocksOnce = %d, want 1", n)
+	}
+	paused, err := st.GetSandboxState(ctx, id)
+	if err != nil || paused.State != StatePaused || !paused.PauseLocked || paused.PauseLockReason != "admin_lock" {
+		t.Fatalf("enforcement pause-lock was not reconciled: %+v err=%v", paused, err)
+	}
+	var blocked *EnforcementBlockedError
+	if err := svc.CheckResumeAllowed(ctx, id); !errors.As(err, &blocked) || blocked.Code != "sandbox_pause_locked" {
+		t.Fatalf("reconciled enforcement lock must block resume, got %v", err)
 	}
 }
 
