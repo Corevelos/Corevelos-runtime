@@ -39,6 +39,8 @@ pub const CAP_UPDATE_PAUSE_TO_SNAPSHOT: &str = "update.pause_to_snapshot";
 pub const CAP_ERRORS_CODED: &str = "errors.coded";
 /// Hotplug one virtiofs volume into a running sandbox.
 pub const CAP_EXT_HOTPLUG_VIRTIOFS: &str = "ext.hotplug_virtiofs";
+/// Live scale-up of vCPUs and memory on a running sandbox.
+pub const CAP_EXT_RESIZE_VM: &str = "ext.resize_vm";
 /// Online rootfs resize during snapshot restore and cold boot (`need_resize`).
 pub const CAP_ROOTFS_RESIZE: &str = "rootfs.resize";
 
@@ -62,6 +64,20 @@ pub const ERR_HOTPLUG_UNAVAILABLE: &str = "shim_error_hotplug_unavailable";
 pub const ERR_HOTPLUG_DEVICE_FAILED: &str = "shim_error_hotplug_device_failed";
 /// The guest agent failed to mount the share into the container.
 pub const ERR_HOTPLUG_MOUNT_FAILED: &str = "shim_error_hotplug_mount_failed";
+/// A live resize request is out of range or otherwise unusable.
+pub const ERR_RESIZE_INVALID_ARGUMENT: &str = "shim_error_resize_invalid_argument";
+/// The sandbox is not running, so it cannot be resized.
+pub const ERR_RESIZE_NOT_RUNNING: &str = "shim_error_resize_not_running";
+/// A snapshot freeze is in progress.
+pub const ERR_RESIZE_FROZEN: &str = "shim_error_resize_frozen";
+/// The host architecture cannot hotplug CPUs/memory.
+pub const ERR_RESIZE_UNSUPPORTED: &str = "shim_error_resize_unsupported";
+/// The VMM or the guest agent is not available.
+pub const ERR_RESIZE_UNAVAILABLE: &str = "shim_error_resize_unavailable";
+/// The VMM rejected the resize.
+pub const ERR_RESIZE_VMM_FAILED: &str = "shim_error_resize_vmm_failed";
+/// The VMM resized, but the guest failed to online the resources.
+pub const ERR_RESIZE_GUEST_FAILED: &str = "shim_error_resize_guest_failed";
 
 /// The pre-capability wording, unchanged.
 pub const MSG_UNKNOWN_ACTION: &str = "unknown update ext action: ";
@@ -79,6 +95,7 @@ pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[
     (CAP_UPDATE_PAUSE_TO_SNAPSHOT, 1),
     (CAP_ERRORS_CODED, 1),
     (CAP_EXT_HOTPLUG_VIRTIOFS, 1),
+    (CAP_EXT_RESIZE_VM, 1),
     (CAP_ROOTFS_RESIZE, 1),
 ];
 
@@ -165,6 +182,12 @@ pub fn is_coded_pause_busy(message: &str) -> bool {
 /// `code: message`. Hotplug failures use this so a caller can branch on the
 /// code and still read the reason.
 pub fn coded_hotplug(code: &str, message: impl std::fmt::Display) -> String {
+    format!("{code}: {message}")
+}
+
+/// Live resize failures carry the same `code: message` shape so Cubelet can
+/// branch on the code without parsing the reason text.
+pub fn coded_resize(code: &str, message: impl std::fmt::Display) -> String {
     format!("{code}: {message}")
 }
 

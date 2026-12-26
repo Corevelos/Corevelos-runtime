@@ -24,6 +24,7 @@ const (
 	SandboxUpdateAction                    = "/sandbox/update"
 	SandboxNetworkAction                   = "/sandbox/network"
 	SandboxVolumeAttachAction              = "/sandbox/volume/attach"
+	SandboxResizeAction                    = "/sandbox/resize"
 	SandboxTimeoutAction                   = "/sandbox/timeout"
 	SandboxRefreshAction                   = "/sandbox/refresh"
 	SandboxCommitAction                    = "/sandbox/commit"

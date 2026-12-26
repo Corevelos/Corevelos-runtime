@@ -23,7 +23,9 @@ use std::sync::Arc;
 
 use crate::common::utils::Utils;
 use async_trait::async_trait;
-use protoc::shim_ext::{HotplugVirtioFsRequest, HotplugVirtioFsResponse};
+use protoc::shim_ext::{
+    HotplugVirtioFsRequest, HotplugVirtioFsResponse, ResizeVmRequest, ResizeVmResponse,
+};
 use protoc::shim_ext_ttrpc::{create_shim_ext_service, ShimExtService};
 use tokio::sync::Mutex;
 use ttrpc::r#async::{Server, TtrpcContext};
@@ -145,6 +147,31 @@ impl ShimExtService for ShimExt {
             }),
             Err(e) => {
                 errf!(self.log, "hotplug virtiofs failed:{}", e);
+                Err(ttrpc::Error::Others(e))
+            }
+        }
+    }
+
+    async fn resize_vm(
+        &self,
+        _ctx: &TtrpcContext,
+        req: ResizeVmRequest,
+    ) -> ttrpc::Result<ResizeVmResponse> {
+        infof!(
+            self.log,
+            "resize vm cpu:{} memory_mb:{}",
+            req.cpu,
+            req.memory_mb
+        );
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        match SandBox::resize_vm_live(&self.sandbox, &req).await {
+            Ok((cpu, memory_mb)) => Ok(ResizeVmResponse {
+                cpu,
+                memory_mb,
+                ..Default::default()
+            }),
+            Err(e) => {
+                errf!(self.log, "resize vm failed:{}", e);
                 Err(ttrpc::Error::Others(e))
             }
         }

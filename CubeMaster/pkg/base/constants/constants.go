@@ -146,6 +146,10 @@ const (
 	CubeAnnotationVMMaxMemoryMB      = "cube.master.vm.max_memory_mb"
 	CubeAnnotationVMSnapshotCPU      = "cube.master.vm.snapshot_cpu"
 	CubeAnnotationVMSnapshotMemoryMB = "cube.master.vm.snapshot_memory_mb"
+	// Live runtime CPU/memory resize target (millicores and MiB) carried on
+	// the Cubelet Update(resize) request.
+	CubeAnnotationVMTargetCPUMilli = "cube.master.vm.target_cpu_milli"
+	CubeAnnotationVMTargetMemoryMB = "cube.master.vm.target_memory_mb"
 
 	CubeAnnotationsVirtiofsCache = "cube.master.virtiofs.cache"
 

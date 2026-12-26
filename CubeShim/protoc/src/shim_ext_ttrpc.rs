@@ -38,6 +38,11 @@ impl ShimExtServiceClient {
         let mut cres = super::shim_ext::HotplugVirtioFsResponse::new();
         ::ttrpc::async_client_request!(self, ctx, req, "cube.shim.ext.v1.ShimExtService", "HotplugVirtioFs", cres);
     }
+
+    pub async fn resize_vm(&self, ctx: ttrpc::context::Context, req: &super::shim_ext::ResizeVmRequest) -> ::ttrpc::Result<super::shim_ext::ResizeVmResponse> {
+        let mut cres = super::shim_ext::ResizeVmResponse::new();
+        ::ttrpc::async_client_request!(self, ctx, req, "cube.shim.ext.v1.ShimExtService", "ResizeVm", cres);
+    }
 }
 
 struct HotplugVirtioFsMethod {
@@ -51,10 +56,24 @@ impl ::ttrpc::r#async::MethodHandler for HotplugVirtioFsMethod {
     }
 }
 
+struct ResizeVmMethod {
+    service: Arc<std::boxed::Box<dyn ShimExtService + Send + Sync>>,
+}
+
+#[async_trait]
+impl ::ttrpc::r#async::MethodHandler for ResizeVmMethod {
+    async fn handler(&self, ctx: ::ttrpc::r#async::TtrpcContext, req: ::ttrpc::Request) -> ::ttrpc::Result<(u32, Vec<u8>)> {
+        ::ttrpc::async_request_handler!(self, ctx, req, shim_ext, ResizeVmRequest, resize_vm);
+    }
+}
+
 #[async_trait]
 pub trait ShimExtService: Sync {
     async fn hotplug_virtio_fs(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::shim_ext::HotplugVirtioFsRequest) -> ::ttrpc::Result<super::shim_ext::HotplugVirtioFsResponse> {
         Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/cube.shim.ext.v1.ShimExtService/HotplugVirtioFs is not supported".to_string())))
+    }
+    async fn resize_vm(&self, _ctx: &::ttrpc::r#async::TtrpcContext, _req: super::shim_ext::ResizeVmRequest) -> ::ttrpc::Result<super::shim_ext::ResizeVmResponse> {
+        Err(::ttrpc::Error::RpcStatus(::ttrpc::get_status(::ttrpc::Code::NOT_FOUND, "/cube.shim.ext.v1.ShimExtService/ResizeVm is not supported".to_string())))
     }
 }
 
@@ -63,6 +82,9 @@ pub fn create_shim_ext_service(service: Arc<std::boxed::Box<dyn ShimExtService +
 
     methods.insert("/cube.shim.ext.v1.ShimExtService/HotplugVirtioFs".to_string(),
                     std::boxed::Box::new(HotplugVirtioFsMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
+
+    methods.insert("/cube.shim.ext.v1.ShimExtService/ResizeVm".to_string(),
+                    std::boxed::Box::new(ResizeVmMethod{service: service.clone()}) as std::boxed::Box<dyn ::ttrpc::r#async::MethodHandler + Send + Sync>);
 
     methods
 }

@@ -10,6 +10,8 @@ use validator::Validate;
 
 pub mod snapshot_mode;
 pub use snapshot_mode::{normalize_request, SnapshotMode};
+pub mod resize;
+pub use resize::{ResizeSandboxRequest, ResizeSandboxResponse};
 
 // ─── Common ────────────────────────────────────────────────────────────────
 

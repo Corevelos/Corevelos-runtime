@@ -37,6 +37,9 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+mod resize;
+pub use resize::SandboxResizeRequest;
+
 const TEMPLATE_ID_LABEL_KEY: &str = "cube.master.appsnapshot.template.id";
 
 // ─── Client ────────────────────────────────────────────────────────────────

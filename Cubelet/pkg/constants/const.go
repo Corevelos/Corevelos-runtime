@@ -274,6 +274,10 @@ const (
 	MasterAnnotationVMMaxMemoryMB      = "cube.master.vm.max_memory_mb"
 	MasterAnnotationVMSnapshotCPU      = "cube.master.vm.snapshot_cpu"
 	MasterAnnotationVMSnapshotMemoryMB = "cube.master.vm.snapshot_memory_mb"
+	// Live runtime CPU/memory resize target (millicores and MiB) carried on
+	// the Cubelet Update(resize) request.
+	MasterAnnotationVMTargetCPUMilli = "cube.master.vm.target_cpu_milli"
+	MasterAnnotationVMTargetMemoryMB = "cube.master.vm.target_memory_mb"
 )
 
 // GuestAffectingMasterAnnotations lists the cube.master.* request-level
@@ -396,6 +400,7 @@ const (
 	UpdateActionNetwork            = "network"
 	UpdateActionAttachVolume       = "attach-volume"
 	UpdateActionAttachVolumeStatus = "attach-volume-status"
+	UpdateActionResize             = "resize"
 	PreStopTypePause               = "pause"
 	PreStopTypeDestroy             = "destroy"
 )

@@ -201,6 +201,115 @@ func (x *HotplugVirtioFsResponse) GetGuestMountPoint() string {
 	return ""
 }
 
+type ResizeVmRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Target vCPU count. 0 keeps the current count.
+	Cpu uint32 `protobuf:"varint,1,opt,name=cpu,proto3" json:"cpu,omitempty"`
+	// Target memory in MiB. 0 keeps the current size. Growth must be a
+	// multiple of 128 MiB (ACPI DIMM alignment).
+	MemoryMb      uint32 `protobuf:"varint,2,opt,name=memory_mb,json=memoryMb,proto3" json:"memory_mb,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResizeVmRequest) Reset() {
+	*x = ResizeVmRequest{}
+	mi := &file_shim_ext_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResizeVmRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResizeVmRequest) ProtoMessage() {}
+
+func (x *ResizeVmRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResizeVmRequest.ProtoReflect.Descriptor instead.
+func (*ResizeVmRequest) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ResizeVmRequest) GetCpu() uint32 {
+	if x != nil {
+		return x.Cpu
+	}
+	return 0
+}
+
+func (x *ResizeVmRequest) GetMemoryMb() uint32 {
+	if x != nil {
+		return x.MemoryMb
+	}
+	return 0
+}
+
+type ResizeVmResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Effective vCPU count after the call.
+	Cpu uint32 `protobuf:"varint,1,opt,name=cpu,proto3" json:"cpu,omitempty"`
+	// Effective memory in MiB after the call.
+	MemoryMb      uint32 `protobuf:"varint,2,opt,name=memory_mb,json=memoryMb,proto3" json:"memory_mb,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResizeVmResponse) Reset() {
+	*x = ResizeVmResponse{}
+	mi := &file_shim_ext_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResizeVmResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResizeVmResponse) ProtoMessage() {}
+
+func (x *ResizeVmResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResizeVmResponse.ProtoReflect.Descriptor instead.
+func (*ResizeVmResponse) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ResizeVmResponse) GetCpu() uint32 {
+	if x != nil {
+		return x.Cpu
+	}
+	return 0
+}
+
+func (x *ResizeVmResponse) GetMemoryMb() uint32 {
+	if x != nil {
+		return x.MemoryMb
+	}
+	return 0
+}
+
 var File_shim_ext_proto protoreflect.FileDescriptor
 
 const file_shim_ext_proto_rawDesc = "" +
@@ -221,9 +330,16 @@ const file_shim_ext_proto_rawDesc = "" +
 	"\x0eno_readdirplus\x18\n" +
 	" \x01(\bR\rnoReaddirplus\"E\n" +
 	"\x17HotplugVirtioFsResponse\x12*\n" +
-	"\x11guest_mount_point\x18\x01 \x01(\tR\x0fguestMountPoint2x\n" +
+	"\x11guest_mount_point\x18\x01 \x01(\tR\x0fguestMountPoint\"@\n" +
+	"\x0fResizeVmRequest\x12\x10\n" +
+	"\x03cpu\x18\x01 \x01(\rR\x03cpu\x12\x1b\n" +
+	"\tmemory_mb\x18\x02 \x01(\rR\bmemoryMb\"A\n" +
+	"\x10ResizeVmResponse\x12\x10\n" +
+	"\x03cpu\x18\x01 \x01(\rR\x03cpu\x12\x1b\n" +
+	"\tmemory_mb\x18\x02 \x01(\rR\bmemoryMb2\xcb\x01\n" +
 	"\x0eShimExtService\x12f\n" +
-	"\x0fHotplugVirtioFs\x12(.cube.shim.ext.v1.HotplugVirtioFsRequest\x1a).cube.shim.ext.v1.HotplugVirtioFsResponseBFZDgithub.com/tencentcloud/CubeSandbox/Cubelet/api/shimext/v1;shimextv1b\x06proto3"
+	"\x0fHotplugVirtioFs\x12(.cube.shim.ext.v1.HotplugVirtioFsRequest\x1a).cube.shim.ext.v1.HotplugVirtioFsResponse\x12Q\n" +
+	"\bResizeVm\x12!.cube.shim.ext.v1.ResizeVmRequest\x1a\".cube.shim.ext.v1.ResizeVmResponseBFZDgithub.com/tencentcloud/CubeSandbox/Cubelet/api/shimext/v1;shimextv1b\x06proto3"
 
 var (
 	file_shim_ext_proto_rawDescOnce sync.Once
@@ -237,16 +353,20 @@ func file_shim_ext_proto_rawDescGZIP() []byte {
 	return file_shim_ext_proto_rawDescData
 }
 
-var file_shim_ext_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_shim_ext_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_shim_ext_proto_goTypes = []any{
 	(*HotplugVirtioFsRequest)(nil),  // 0: cube.shim.ext.v1.HotplugVirtioFsRequest
 	(*HotplugVirtioFsResponse)(nil), // 1: cube.shim.ext.v1.HotplugVirtioFsResponse
+	(*ResizeVmRequest)(nil),         // 2: cube.shim.ext.v1.ResizeVmRequest
+	(*ResizeVmResponse)(nil),        // 3: cube.shim.ext.v1.ResizeVmResponse
 }
 var file_shim_ext_proto_depIdxs = []int32{
 	0, // 0: cube.shim.ext.v1.ShimExtService.HotplugVirtioFs:input_type -> cube.shim.ext.v1.HotplugVirtioFsRequest
-	1, // 1: cube.shim.ext.v1.ShimExtService.HotplugVirtioFs:output_type -> cube.shim.ext.v1.HotplugVirtioFsResponse
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
+	2, // 1: cube.shim.ext.v1.ShimExtService.ResizeVm:input_type -> cube.shim.ext.v1.ResizeVmRequest
+	1, // 2: cube.shim.ext.v1.ShimExtService.HotplugVirtioFs:output_type -> cube.shim.ext.v1.HotplugVirtioFsResponse
+	3, // 3: cube.shim.ext.v1.ShimExtService.ResizeVm:output_type -> cube.shim.ext.v1.ResizeVmResponse
+	2, // [2:4] is the sub-list for method output_type
+	0, // [0:2] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -263,7 +383,7 @@ func file_shim_ext_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_shim_ext_proto_rawDesc), len(file_shim_ext_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -43,6 +43,9 @@ const (
 	// CapExtHotplugVirtioFS is the shim extension socket HotplugVirtioFs.
 	// A sandbox whose shim does not declare it cannot attach a volume at runtime.
 	CapExtHotplugVirtioFS = "ext.hotplug_virtiofs"
+	// CapExtResizeVm is the shim extension socket ResizeVm: live scale-up of
+	// vCPUs and memory on a running sandbox.
+	CapExtResizeVm = "ext.resize_vm"
 	// CapRootfsResize means the shim supports explicit per-disk create-time online
 	// rootfs resize (`need_resize`) on both snapshot restore and cold boot.
 	CapRootfsResize = "rootfs.resize"
@@ -77,6 +80,14 @@ const (
 	ErrCodeHotplugUnavailable     = "shim_error_hotplug_unavailable"
 	ErrCodeHotplugDeviceFailed    = "shim_error_hotplug_device_failed"
 	ErrCodeHotplugMountFailed     = "shim_error_hotplug_mount_failed"
+	// Live resize failures use these prefixes, then ": " and the reason.
+	ErrCodeResizeInvalidArgument = "shim_error_resize_invalid_argument"
+	ErrCodeResizeNotRunning      = "shim_error_resize_not_running"
+	ErrCodeResizeFrozen          = "shim_error_resize_frozen"
+	ErrCodeResizeUnsupported     = "shim_error_resize_unsupported"
+	ErrCodeResizeUnavailable     = "shim_error_resize_unavailable"
+	ErrCodeResizeVMMFailed       = "shim_error_resize_vmm_failed"
+	ErrCodeResizeGuestFailed     = "shim_error_resize_guest_failed"
 )
 
 // LegacyPauseBusyFragments are the pre-capability wording for a pause refusal.

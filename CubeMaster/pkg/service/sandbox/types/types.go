@@ -1041,6 +1041,26 @@ type AttachVolumeRes struct {
 	Ret       *Ret   `json:"ret,omitempty"`
 }
 
+// ResizeSandboxReq is the wire shape for POST /cube/sandbox/resize. CPU is the
+// target vCPU count in millicores (whole vCPU multiples) and MemoryMB is the
+// target memory in MiB. Either may be omitted to keep that dimension.
+type ResizeSandboxReq struct {
+	RequestID    string `json:"requestID"`
+	SandboxID    string `json:"sandboxID"`
+	InstanceType string `json:"instanceType"`
+	CPU          uint32 `json:"cpu,omitempty"`
+	MemoryMB     uint32 `json:"memory_mb,omitempty"`
+}
+
+// ResizeSandboxRes is the master-side response for /cube/sandbox/resize.
+type ResizeSandboxRes struct {
+	RequestID string `json:"requestID,omitempty"`
+	SandboxID string `json:"sandboxID,omitempty"`
+	CPU       uint32 `json:"cpu,omitempty"`
+	MemoryMB  uint32 `json:"memory_mb,omitempty"`
+	Ret       *Ret   `json:"ret,omitempty"`
+}
+
 // SetTimeoutRequest is the wire shape for POST /cube/sandbox/timeout.
 // Mirrors CubeAPI's SandboxTimeoutRequest field-for-field. `timeout` is the
 // new idle TTL in seconds counted from "now": the master refreshes the

@@ -28,6 +28,7 @@ use ttrpc::r#async::Client;
 use super::config::{Fs, ANNO_VMM_FS, VIRTIO_FS_ID, VIRTIO_FS_TAG};
 use super::device;
 use super::disk::Disk;
+use super::live_resize;
 use super::pmem::Pmem;
 use super::snapshot_mode::{
     SnapshotMode, ERR_FREEZE_FAILED, ERR_FREEZE_UNSUPPORTED, ERR_ROOTFS_UNSUPPORTED,
@@ -1802,6 +1803,103 @@ impl SandBox {
         }
 
         Ok(())
+    }
+
+    /// Scale up vCPUs and/or memory in place on the running sandbox.
+    ///
+    /// Entry point of `ShimExtService.ResizeVm`. Callers serialize against
+    /// lifecycle transitions; `sandbox` is held only for the state/plan check
+    /// and the final metadata write-back, never across the VMM or guest-agent
+    /// RPC (keeping exec/stats/state free).
+    pub async fn resize_vm_live(
+        sandbox: &Arc<Mutex<Self>>,
+        req: &protoc::shim_ext::ResizeVmRequest,
+    ) -> CResult<(u32, u32)> {
+        let (plan, ch, client, log) = {
+            let sb = sandbox.lock().await;
+            if !sb.inited || !sb.normal().await {
+                return Err(capabilities::coded_resize(
+                    capabilities::ERR_RESIZE_NOT_RUNNING,
+                    "sandbox not running",
+                ));
+            }
+            if sb.snapshot_is_frozen().await {
+                return Err(capabilities::coded_resize(
+                    capabilities::ERR_RESIZE_FROZEN,
+                    "sandbox is frozen for snapshot",
+                ));
+            }
+            let Some(plan) = live_resize::plan_live_resize(
+                &sb.conf.vm_res,
+                req.cpu,
+                req.memory_mb,
+                std::env::consts::ARCH,
+            )?
+            else {
+                return Ok((
+                    sb.conf.vm_res.cpu,
+                    u32::try_from(sb.conf.vm_res.memory).unwrap_or(u32::MAX),
+                ));
+            };
+            let ch = sb.ch.as_ref().cloned().ok_or_else(|| {
+                capabilities::coded_resize(
+                    capabilities::ERR_RESIZE_UNAVAILABLE,
+                    "hypervisor is None",
+                )
+            })?;
+            let client = sb.client.as_ref().cloned().ok_or_else(|| {
+                capabilities::coded_resize(
+                    capabilities::ERR_RESIZE_UNAVAILABLE,
+                    "agent client is None",
+                )
+            })?;
+            (plan, ch, client, sb.log.clone())
+        };
+
+        {
+            let ch = ch.lock().await;
+            ch.resize_vm(plan.desired_vcpus, plan.desired_ram)
+                .await
+                .map_err(|e| capabilities::coded_resize(capabilities::ERR_RESIZE_VMM_FAILED, e))?;
+        }
+
+        let agent_client = client.lock().await.clone();
+        let req = agent::OnlineCPUMemRequest {
+            wait: true,
+            nb_cpus: plan.added_cpus,
+            cpu_only: plan.desired_ram.is_none(),
+            target_cpus: if plan.cpu_changed { plan.target_cpu } else { 0 },
+            target_memory_mb: if plan.memory_changed {
+                plan.target_memory_mib as u64
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        agent_client
+            .online_cpu_mem(context::with_timeout(25 * 1000 * 1000 * 1000), &req)
+            .await
+            .map_err(|e| {
+                capabilities::coded_resize(
+                    capabilities::ERR_RESIZE_GUEST_FAILED,
+                    format!("online cpu/mem after resize failed:{}", e),
+                )
+            })?;
+
+        {
+            let mut sb = sandbox.lock().await;
+            sb.conf.vm_res.cpu = plan.target_cpu;
+            sb.conf.vm_res.memory = plan.target_memory_mib as u64;
+            sb.conf.vm_res.snap_cpu = plan.target_cpu;
+            sb.conf.vm_res.snap_memory = plan.target_memory_mib as u64;
+        }
+        infof!(
+            log,
+            "live resize vm: cpu {} mem {} MiB",
+            plan.target_cpu,
+            plan.target_memory_mib
+        );
+        Ok((plan.target_cpu, plan.target_memory_mib))
     }
 
     /// Hot-add a virtiofs share to the running sandbox and mount it into a

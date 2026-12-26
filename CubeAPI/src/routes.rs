@@ -18,7 +18,7 @@ use tower_http::{
 };
 
 use crate::{
-    handlers::{health, sandboxes, snapshots, templates, volumes},
+    handlers::{health, resize, sandboxes, snapshots, templates, volumes},
     middleware::{auth::unified_auth, rate_limit::rate_limit},
     state::AppState,
 };
@@ -153,6 +153,10 @@ fn build_e2b_pause_resume_router(state: &AppState, auth_configured: bool) -> Rou
         .route(
             "/sandboxes/:sandboxID/resume",
             post(sandboxes::resume_sandbox),
+        )
+        .route(
+            "/sandboxes/:sandboxID/resize",
+            post(resize::resize_sandbox),
         )
         .route(
             "/sandboxes/:sandboxID/connect",

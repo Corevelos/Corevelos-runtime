@@ -3,6 +3,7 @@
 //
 
 pub mod health;
+pub mod resize;
 pub mod sandboxes;
 pub mod snapshots;
 pub mod templates;

@@ -9,6 +9,7 @@ import (
 
 type ShimExtServiceService interface {
 	HotplugVirtioFs(context.Context, *HotplugVirtioFsRequest) (*HotplugVirtioFsResponse, error)
+	ResizeVm(context.Context, *ResizeVmRequest) (*ResizeVmResponse, error)
 }
 
 func RegisterShimExtServiceService(srv *ttrpc.Server, svc ShimExtServiceService) {
@@ -20,6 +21,13 @@ func RegisterShimExtServiceService(srv *ttrpc.Server, svc ShimExtServiceService)
 					return nil, err
 				}
 				return svc.HotplugVirtioFs(ctx, &req)
+			},
+			"ResizeVm": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
+				var req ResizeVmRequest
+				if err := unmarshal(&req); err != nil {
+					return nil, err
+				}
+				return svc.ResizeVm(ctx, &req)
 			},
 		},
 	})
@@ -38,6 +46,14 @@ func NewShimExtServiceClient(client *ttrpc.Client) ShimExtServiceService {
 func (c *shimextserviceClient) HotplugVirtioFs(ctx context.Context, req *HotplugVirtioFsRequest) (*HotplugVirtioFsResponse, error) {
 	var resp HotplugVirtioFsResponse
 	if err := c.client.Call(ctx, "cube.shim.ext.v1.ShimExtService", "HotplugVirtioFs", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *shimextserviceClient) ResizeVm(ctx context.Context, req *ResizeVmRequest) (*ResizeVmResponse, error) {
+	var resp ResizeVmResponse
+	if err := c.client.Call(ctx, "cube.shim.ext.v1.ShimExtService", "ResizeVm", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

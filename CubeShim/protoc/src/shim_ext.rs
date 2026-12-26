@@ -694,6 +694,388 @@ impl ::protobuf::reflect::ProtobufValue for HotplugVirtioFsResponse {
     }
 }
 
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct ResizeVmRequest {
+    // message fields
+    pub cpu: u32,
+    pub memory_mb: u32,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a ResizeVmRequest {
+    fn default() -> &'a ResizeVmRequest {
+        <ResizeVmRequest as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ResizeVmRequest {
+    pub fn new() -> ResizeVmRequest {
+        ::std::default::Default::default()
+    }
+
+    // uint32 cpu = 1;
+
+
+    pub fn get_cpu(&self) -> u32 {
+        self.cpu
+    }
+    pub fn clear_cpu(&mut self) {
+        self.cpu = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_cpu(&mut self, v: u32) {
+        self.cpu = v;
+    }
+
+    // uint32 memory_mb = 2;
+
+
+    pub fn get_memory_mb(&self) -> u32 {
+        self.memory_mb
+    }
+    pub fn clear_memory_mb(&mut self) {
+        self.memory_mb = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_memory_mb(&mut self, v: u32) {
+        self.memory_mb = v;
+    }
+}
+
+impl ::protobuf::Message for ResizeVmRequest {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.cpu = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.memory_mb = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.cpu != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.cpu, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.memory_mb != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.memory_mb, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if self.cpu != 0 {
+            os.write_uint32(1, self.cpu)?;
+        }
+        if self.memory_mb != 0 {
+            os.write_uint32(2, self.memory_mb)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> ResizeVmRequest {
+        ResizeVmRequest::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                "cpu",
+                |m: &ResizeVmRequest| { &m.cpu },
+                |m: &mut ResizeVmRequest| { &mut m.cpu },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                "memory_mb",
+                |m: &ResizeVmRequest| { &m.memory_mb },
+                |m: &mut ResizeVmRequest| { &mut m.memory_mb },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<ResizeVmRequest>(
+                "ResizeVmRequest",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static ResizeVmRequest {
+        static instance: ::protobuf::rt::LazyV2<ResizeVmRequest> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(ResizeVmRequest::new)
+    }
+}
+
+impl ::protobuf::Clear for ResizeVmRequest {
+    fn clear(&mut self) {
+        self.cpu = 0;
+        self.memory_mb = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for ResizeVmRequest {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ResizeVmRequest {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+#[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
+#[cfg_attr(feature = "with-serde", serde(default))]
+pub struct ResizeVmResponse {
+    // message fields
+    pub cpu: u32,
+    pub memory_mb: u32,
+    // special fields
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub unknown_fields: ::protobuf::UnknownFields,
+    #[cfg_attr(feature = "with-serde", serde(skip))]
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a ResizeVmResponse {
+    fn default() -> &'a ResizeVmResponse {
+        <ResizeVmResponse as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl ResizeVmResponse {
+    pub fn new() -> ResizeVmResponse {
+        ::std::default::Default::default()
+    }
+
+    // uint32 cpu = 1;
+
+
+    pub fn get_cpu(&self) -> u32 {
+        self.cpu
+    }
+    pub fn clear_cpu(&mut self) {
+        self.cpu = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_cpu(&mut self, v: u32) {
+        self.cpu = v;
+    }
+
+    // uint32 memory_mb = 2;
+
+
+    pub fn get_memory_mb(&self) -> u32 {
+        self.memory_mb
+    }
+    pub fn clear_memory_mb(&mut self) {
+        self.memory_mb = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_memory_mb(&mut self, v: u32) {
+        self.memory_mb = v;
+    }
+}
+
+impl ::protobuf::Message for ResizeVmResponse {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.cpu = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.memory_mb = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.cpu != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.cpu, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.memory_mb != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.memory_mb, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if self.cpu != 0 {
+            os.write_uint32(1, self.cpu)?;
+        }
+        if self.memory_mb != 0 {
+            os.write_uint32(2, self.memory_mb)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> ResizeVmResponse {
+        ResizeVmResponse::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
+        descriptor.get(|| {
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                "cpu",
+                |m: &ResizeVmResponse| { &m.cpu },
+                |m: &mut ResizeVmResponse| { &mut m.cpu },
+            ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                "memory_mb",
+                |m: &ResizeVmResponse| { &m.memory_mb },
+                |m: &mut ResizeVmResponse| { &mut m.memory_mb },
+            ));
+            ::protobuf::reflect::MessageDescriptor::new_pb_name::<ResizeVmResponse>(
+                "ResizeVmResponse",
+                fields,
+                file_descriptor_proto()
+            )
+        })
+    }
+
+    fn default_instance() -> &'static ResizeVmResponse {
+        static instance: ::protobuf::rt::LazyV2<ResizeVmResponse> = ::protobuf::rt::LazyV2::INIT;
+        instance.get(ResizeVmResponse::new)
+    }
+}
+
+impl ::protobuf::Clear for ResizeVmResponse {
+    fn clear(&mut self) {
+        self.cpu = 0;
+        self.memory_mb = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::std::fmt::Debug for ResizeVmResponse {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::protobuf::text_format::fmt(self, f)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for ResizeVmResponse {
+    fn as_ref(&self) -> ::protobuf::reflect::ReflectValueRef {
+        ::protobuf::reflect::ReflectValueRef::Message(self)
+    }
+}
+
 static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x0eshim_ext.proto\x12\x10cube.shim.ext.v1\"\xd9\x02\n\x16HotplugVirti\
     oFsRequest\x12\x12\n\x03tag\x18\x01\x20\x01(\tR\x03tagB\0\x12\x1f\n\nsha\
@@ -705,7 +1087,11 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x08\x20\x01(\tR\x05cacheB\0\x12\x1e\n\twriteback\x18\t\x20\x01(\x08R\tw\
     ritebackB\0\x12'\n\x0eno_readdirplus\x18\n\x20\x01(\x08R\rnoReaddirplusB\
     \0:\0\"I\n\x17HotplugVirtioFsResponse\x12,\n\x11guest_mount_point\x18\
-    \x01\x20\x01(\tR\x0fguestMountPointB\0:\0B\0b\x06proto3\
+    \x01\x20\x01(\tR\x0fguestMountPointB\0:\0\"F\n\x0fResizeVmRequest\x12\
+    \x12\n\x03cpu\x18\x01\x20\x01(\rR\x03cpuB\0\x12\x1d\n\tmemory_mb\x18\x02\
+    \x20\x01(\rR\x08memoryMbB\0:\0\"G\n\x10ResizeVmResponse\x12\x12\n\x03cpu\
+    \x18\x01\x20\x01(\rR\x03cpuB\0\x12\x1d\n\tmemory_mb\x18\x02\x20\x01(\rR\
+    \x08memoryMbB\0:\0B\0b\x06proto3\
 ";
 
 static file_descriptor_proto_lazy: ::protobuf::rt::LazyV2<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::rt::LazyV2::INIT;

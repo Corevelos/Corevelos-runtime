@@ -25,6 +25,10 @@ service ShimExtService {
 	// The call is synchronous: on success the mount is visible in the
 	// container. There is no detach RPC in v1.
 	rpc HotplugVirtioFs(HotplugVirtioFsRequest) returns (HotplugVirtioFsResponse);
+	// ResizeVm scale-up vCPUs and/or memory in place on a running sandbox.
+	// It is synchronous: on success the guest has onlined the added CPUs
+	// and memory. Scale-up only; there is no shrink RPC.
+	rpc ResizeVm(ResizeVmRequest) returns (ResizeVmResponse);
 }
 
 message HotplugVirtioFsRequest {
@@ -57,4 +61,19 @@ message HotplugVirtioFsResponse {
 	// Guest path where the virtiofs is mounted before it is bound into
 	// the container (/run/virtiofs/<tag>).
 	string guest_mount_point = 1;
+}
+
+message ResizeVmRequest {
+	// Target vCPU count. 0 keeps the current count.
+	uint32 cpu = 1;
+	// Target memory in MiB. 0 keeps the current size. Growth must be a
+	// multiple of 128 MiB (ACPI DIMM alignment).
+	uint32 memory_mb = 2;
+}
+
+message ResizeVmResponse {
+	// Effective vCPU count after the call.
+	uint32 cpu = 1;
+	// Effective memory in MiB after the call.
+	uint32 memory_mb = 2;
 }

@@ -18,16 +18,17 @@ use crate::{
         CubeNetworkConfig, CubeProbeHandler, CubeRestartStatus, CubeTCPSocket,
         DeleteSandboxRequest, ForkSandboxRequest, ListSandboxRequest, RestartBackoffConfig,
         SandboxAttachVolumeRequest, SandboxInfo, SandboxLogsRequest, SandboxNetworkRequest,
-        SandboxRefreshRequest, SandboxStatus, SandboxTimeoutRequest, SandboxUpdateRequest,
-        VolumeSpec,
+        SandboxRefreshRequest, SandboxResizeRequest, SandboxStatus, SandboxTimeoutRequest,
+        SandboxUpdateRequest, VolumeSpec,
     },
     error::{AppError, AppResult},
     models::{
         normalize_request, EgressRule, EgressRuleMatch, ForkError, ForkRequest, ForkResponse,
-        ForkResult, LivenessProbe, LogLevel as ModelLogLevel, NewSandbox, RestartBackoff,
-        RestartStatus, Sandbox, SandboxAutoResume, SandboxDetail, SandboxLifecycleConfig,
-        SandboxLog, SandboxLogEntry, SandboxLogs, SandboxLogsV2Response, SandboxNetworkConfig,
-        SandboxNetworkConfigEcho, SandboxOnTimeout, SandboxState, SandboxVolumeMount, SnapshotMode,
+        ForkResult, LivenessProbe, LogLevel as ModelLogLevel, NewSandbox, ResizeSandboxRequest,
+        ResizeSandboxResponse, RestartBackoff, RestartStatus, Sandbox, SandboxAutoResume,
+        SandboxDetail, SandboxLifecycleConfig, SandboxLog, SandboxLogEntry, SandboxLogs,
+        SandboxLogsV2Response, SandboxNetworkConfig, SandboxNetworkConfigEcho, SandboxOnTimeout,
+        SandboxState, SandboxVolumeMount, SnapshotMode,
     },
 };
 
@@ -41,6 +42,10 @@ const RET_CODE_CONFLICT: i32 = 130409;
 /// It is a 409, not a server fault: retrying the same node cannot succeed.
 const RET_CODE_PRECONDITION: i32 = 130568;
 const RET_CODE_INVALID_PARAM: i32 = 130483;
+/// `errorcode.MasterParamsError`: CubeMaster-side request validation failure.
+const RET_CODE_MASTER_PARAMS_ERROR: i32 = 130400;
+/// `errorcode.HostResourcesNotEnough`: the node cannot fit the requested growth.
+const RET_CODE_HOST_RESOURCES_NOT_ENOUGH: i32 = 130591;
 /// `errorcode.MasterUnavailable`: Redis lock or another dependency is down.
 const RET_CODE_UNAVAILABLE: i32 = 130503;
 const RET_CODE_TASK_STATE_INVALID: i32 = 130490;
@@ -2532,6 +2537,82 @@ fn to_liveness_probe(p: &LivenessProbe) -> CubeLivenessProbe {
         period_second: p.period_second,
         failure_threshold: p.failure_threshold,
         probe_timeout_second: p.probe_timeout_second,
+    }
+}
+
+impl SandboxService {
+    /// Scale up a running sandbox's CPU and/or memory in place.
+    pub async fn resize_sandbox(
+        &self,
+        sandbox_id: &str,
+        req: ResizeSandboxRequest,
+    ) -> AppResult<ResizeSandboxResponse> {
+        let cpu = resolve_sandbox_cpu_millicores(req.cpu, req.cpu_count)?;
+        let memory = resolve_sandbox_memory_mib(req.memory, req.memory_mb)?;
+        if cpu.is_none() && memory.is_none() {
+            return Err(AppError::BadRequest(
+                "cpu or memory is required to resize a sandbox".to_string(),
+            ));
+        }
+        let rsp = self
+            .cubemaster
+            .resize_sandbox(&SandboxResizeRequest {
+                request_id: Uuid::new_v4().to_string(),
+                sandbox_id: sandbox_id.to_string(),
+                instance_type: self.instance_type.clone(),
+                cpu,
+                memory_mb: memory,
+            })
+            .await
+            .map_err(|e| map_resize_cubemaster_err(e, sandbox_id))?;
+        Ok(ResizeSandboxResponse {
+            sandbox_id: if rsp.sandbox_id.trim().is_empty() {
+                sandbox_id.to_string()
+            } else {
+                rsp.sandbox_id
+            },
+            cpu_count: rsp.cpu.div_ceil(1000),
+            memory_mb: rsp.memory_mb,
+        })
+    }
+}
+
+fn map_resize_cubemaster_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
+    match e {
+        CubeMasterError::Api { ret_code, ret_msg }
+            if ret_code == RET_CODE_NOT_FOUND || ret_code == RET_CODE_NOT_FOUND_AT_CUBELET =>
+        {
+            let detail = if ret_msg.trim().is_empty() {
+                format!("sandbox {sandbox_id} not found")
+            } else {
+                ret_msg
+            };
+            AppError::NotFound(detail)
+        }
+        CubeMasterError::Api { ret_code, ret_msg }
+            if ret_code == RET_CODE_CONFLICT
+                || ret_code == RET_CODE_PRECONDITION
+                || ret_code == RET_CODE_HOST_RESOURCES_NOT_ENOUGH =>
+        {
+            let detail = if ret_msg.trim().is_empty() {
+                format!("sandbox {sandbox_id} cannot be resized")
+            } else {
+                ret_msg
+            };
+            AppError::Conflict(detail)
+        }
+        CubeMasterError::Api { ret_code, ret_msg }
+            if ret_code == RET_CODE_INVALID_PARAM || ret_code == RET_CODE_MASTER_PARAMS_ERROR =>
+        {
+            AppError::BadRequest(ret_msg)
+        }
+        CubeMasterError::Api { ret_code, ret_msg } if ret_code == RET_CODE_UNAVAILABLE => {
+            AppError::ServiceUnavailable {
+                message: ret_msg,
+                retry_after: 1,
+            }
+        }
+        other => params_error_or_internal(other),
     }
 }
 
@@ -8096,5 +8177,153 @@ mod tests {
         assert_eq!(pausing.state, SandboxState::Pausing);
         assert_eq!(pausing.pause_snapshot_id.as_deref(), Some("snap-stale"));
         assert_eq!(pausing.pause_remote_status.as_deref(), Some("ready"));
+    }
+}
+
+#[cfg(test)]
+mod resize_service_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{routing::post, Json, Router};
+
+    use super::*;
+
+    fn map_resize(code: i32) -> AppError {
+        map_resize_cubemaster_err(
+            CubeMasterError::Api {
+                ret_code: code,
+                ret_msg: "message".to_string(),
+            },
+            "sb-1",
+        )
+    }
+
+    #[test]
+    fn resize_errors_map_to_client_statuses() {
+        assert!(matches!(
+            map_resize(RET_CODE_NOT_FOUND),
+            AppError::NotFound(_)
+        ));
+        assert!(matches!(
+            map_resize(RET_CODE_NOT_FOUND_AT_CUBELET),
+            AppError::NotFound(_)
+        ));
+        assert!(matches!(
+            map_resize(RET_CODE_CONFLICT),
+            AppError::Conflict(_)
+        ));
+        assert!(matches!(
+            map_resize(RET_CODE_PRECONDITION),
+            AppError::Conflict(_)
+        ));
+        assert!(matches!(
+            map_resize(RET_CODE_HOST_RESOURCES_NOT_ENOUGH),
+            AppError::Conflict(_)
+        ));
+        assert!(matches!(
+            map_resize(RET_CODE_INVALID_PARAM),
+            AppError::BadRequest(_)
+        ));
+        assert!(matches!(
+            map_resize(RET_CODE_MASTER_PARAMS_ERROR),
+            AppError::BadRequest(_)
+        ));
+        assert!(matches!(
+            map_resize(RET_CODE_UNAVAILABLE),
+            AppError::ServiceUnavailable { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn resize_forwards_alias_targets_and_maps_response() {
+        let captured: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let capture = captured.clone();
+        let app = Router::new().route(
+            "/cube/sandbox/resize",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let capture = capture.clone();
+                async move {
+                    *capture.lock().unwrap() = Some(body);
+                    Json(serde_json::json!({
+                        "requestID": "req-1",
+                        "sandboxID": "sb-1",
+                        "cpu": 4000,
+                        "memory_mb": 2048,
+                        "ret": { "ret_code": 0, "ret_msg": "success" }
+                    }))
+                }
+            }),
+        );
+        let service = SandboxService::new(
+            CubeMasterClient::new(
+                crate::services::test_support::serve(app).await,
+                reqwest::Client::new(),
+            ),
+            "cubebox".to_string(),
+            "cube.app".to_string(),
+        );
+
+        let rsp = service
+            .resize_sandbox(
+                "sb-1",
+                ResizeSandboxRequest {
+                    cpu: None,
+                    cpu_count: Some(4),
+                    memory: None,
+                    memory_mb: Some(2048),
+                },
+            )
+            .await
+            .expect("resize should succeed");
+        assert_eq!(rsp.sandbox_id, "sb-1");
+        assert_eq!(rsp.cpu_count, 4);
+        assert_eq!(rsp.memory_mb, 2048);
+
+        let sent = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the fake CubeMaster should have received the request");
+        assert_eq!(sent["sandboxID"], "sb-1");
+        assert_eq!(sent["instanceType"], "cubebox");
+        assert_eq!(sent["cpu"], 4000);
+        assert_eq!(sent["memory_mb"], 2048);
+        assert!(sent["requestID"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn resize_requires_a_target_and_rejects_conflicting_aliases() {
+        let service = SandboxService::new(
+            CubeMasterClient::new("http://127.0.0.1:1", reqwest::Client::new()),
+            "cubebox".to_string(),
+            "cube.app".to_string(),
+        );
+        let err = service
+            .resize_sandbox(
+                "sb-1",
+                ResizeSandboxRequest {
+                    cpu: None,
+                    cpu_count: None,
+                    memory: None,
+                    memory_mb: None,
+                },
+            )
+            .await
+            .expect_err("no target must be rejected before calling CubeMaster");
+        assert!(matches!(err, AppError::BadRequest(_)));
+
+        let err = service
+            .resize_sandbox(
+                "sb-1",
+                ResizeSandboxRequest {
+                    cpu: Some(2000),
+                    cpu_count: Some(4),
+                    memory: None,
+                    memory_mb: None,
+                },
+            )
+            .await
+            .expect_err("conflicting cpu and cpuCount must be rejected");
+        assert!(matches!(err, AppError::BadRequest(_)));
     }
 }
