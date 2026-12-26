@@ -7,6 +7,9 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -270,6 +273,91 @@ func TestValidateHostPath(t *testing.T) {
 				t.Errorf("validateHostPath(%q) = %q, want %q", tt.path, got, tt.wantPath)
 			}
 		})
+	}
+}
+
+func TestValidateHostPathWithPrefixesRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	allowed := filepath.Join(root, "allowed")
+	if err := os.Mkdir(allowed, 0o755); err != nil {
+		t.Fatalf("mkdir allowed: %v", err)
+	}
+	outside := t.TempDir()
+	escape := filepath.Join(allowed, "escape")
+	if err := os.Symlink(outside, escape); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	prefixes := []string{allowed + string(filepath.Separator)}
+
+	for _, target := range []string{escape, filepath.Join(escape, "missing-child")} {
+		got, err := validateHostPathWithPrefixes(target, prefixes)
+		if err == nil {
+			t.Fatalf("validateHostPathWithPrefixes(%q) = %q, want error", target, got)
+		}
+		if !strings.Contains(err.Error(), "symlink") && !strings.Contains(err.Error(), "prefix") {
+			t.Fatalf("unexpected error for %q: %v", target, err)
+		}
+	}
+}
+
+func TestValidateHostPathWithPrefixesAllowsInternalSymlink(t *testing.T) {
+	allowed := t.TempDir()
+	realDir := filepath.Join(allowed, "real")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	link := filepath.Join(allowed, "link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Fatalf("symlink internal: %v", err)
+	}
+	prefixes := []string{allowed + string(filepath.Separator)}
+
+	got, err := validateHostPathWithPrefixes(link, prefixes)
+	if err != nil {
+		t.Fatalf("validateHostPathWithPrefixes(%q) error = %v", link, err)
+	}
+	if got != realDir {
+		t.Fatalf("validateHostPathWithPrefixes(%q) = %q, want %q", link, got, realDir)
+	}
+}
+
+func TestValidateHostPathWithPrefixesAllowsSymlinkedPrefix(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Fatalf("symlink prefix: %v", err)
+	}
+	candidate := filepath.Join(link, "data")
+	if err := os.Mkdir(candidate, 0o755); err != nil {
+		t.Fatalf("mkdir candidate: %v", err)
+	}
+	prefixes := []string{link + string(filepath.Separator)}
+
+	got, err := validateHostPathWithPrefixes(candidate, prefixes)
+	if err != nil {
+		t.Fatalf("validateHostPathWithPrefixes(%q) error = %v", candidate, err)
+	}
+	want := filepath.Join(realDir, "data")
+	if got != want {
+		t.Fatalf("validateHostPathWithPrefixes(%q) = %q, want %q", candidate, got, want)
+	}
+}
+
+func TestValidateHostPathWithPrefixesNonexistentUnderAllowed(t *testing.T) {
+	allowed := t.TempDir()
+	prefixes := []string{allowed + string(filepath.Separator)}
+	missing := filepath.Join(allowed, "missing", "child")
+
+	got, err := validateHostPathWithPrefixes(missing, prefixes)
+	if err != nil {
+		t.Fatalf("validateHostPathWithPrefixes(%q) error = %v", missing, err)
+	}
+	if got != missing {
+		t.Fatalf("validateHostPathWithPrefixes(%q) = %q, want %q", missing, got, missing)
 	}
 }
 

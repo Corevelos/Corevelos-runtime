@@ -527,11 +527,6 @@ def test_nested_ro_parent_rw_child_writable_when_child_listed_first(
 # --- Symlink TOCTOU escape ---------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="known-open host-mount symlink TOCTOU (see docstring); strict=True "
-    "turns the fix into a loud XPASS and catches later regressions.",
-)
 def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
     """Reproduce the symlink TOCTOU escape of the host-mount whitelist.
 
@@ -553,11 +548,9 @@ def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
 
     Two secure outcomes make this test pass: the escaper create is rejected
     (path re-validated after symlink resolution), or the create succeeds but the
-    mount does not expose the symlink target. The current code allows the
-    escape, so the test xfails. Once the resolved path is validated it will
-    XPASS, and because the marker is ``strict=True`` that XPASS fails the suite,
-    forcing removal of the marker; a later regression re-introducing the escape
-    then fails loudly instead of being silently tolerated.
+    mount does not expose the symlink target. CubeMaster validates the resolved
+    path and Cubelet opens the source without following symlinks; a regression
+    that re-introduces the escape fails this test loudly.
     """
     token = uuid.uuid4().hex[:12]
     link_name = f"escape-{token}"

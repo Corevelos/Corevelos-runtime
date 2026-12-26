@@ -12,6 +12,28 @@ local trace = require "trace"
 
 trace.start("path")
 
+-- Never let a path-style URL override a host-style sandbox target. Preview
+-- URLs (and normal SDK data-plane URLs) use Host: <port>-<sandbox-id>.<domain>;
+-- accepting /sandbox/<other-id>/<port>/... on those requests would let a
+-- preview token for an allowed app port reach envd/Jupyter or inject the
+-- preview sandbox's traffic token into another sandbox. Plain path-mode
+-- requests carry a proxy host/IP with no <port>-<sandbox-id> prefix instead.
+local function host_targets_sandbox(http_host)
+    if not http_host or http_host == "" then
+        return false
+    end
+    local hostname = http_host:match("^([^%:]+)") or http_host
+    local port, sandbox_id = hostname:match("^(%d+)%-([^%.]+)")
+    return port ~= nil and sandbox_id ~= nil and sandbox_id ~= ""
+end
+
+if host_targets_sandbox(ngx.var.http_host) then
+    ngx.log(ngx.ERR, "LEVEL_WARN||",
+        string.format("request %s rejects path routing under sandbox host %s",
+            tostring(ngx.var.http_x_cube_request_id), tostring(ngx.var.http_host)))
+    utils:respond_forbidden()
+end
+
 local uri = ngx.var.uri or ""
 local ins_id, container_port, rest = uri:match("^/sandbox/([%w_%-]+)/(%d+)(/?.*)$")
 if not ins_id or not container_port then

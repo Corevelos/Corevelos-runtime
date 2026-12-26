@@ -84,11 +84,68 @@ func defaultRunHostDirCommand(ctx context.Context, name string, args ...string) 
 	}
 }
 
+// openHostDirSource opens hostPath as a directory without following any
+// symlinks in the path. The returned file descriptor pins the resolved
+// directory so a symlink swapped in after validation cannot redirect the
+// bind mount to another host path (including "/").
+func openHostDirSource(hostPath string) (*os.File, error) {
+	if hostPath == "" {
+		return nil, fmt.Errorf("source path is empty")
+	}
+	if !filepath.IsAbs(hostPath) {
+		return nil, fmt.Errorf("source path %q is not absolute", hostPath)
+	}
+	cleaned := filepath.Clean(hostPath)
+	const flags = unix.O_PATH | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+
+	dirFD, err := unix.Open("/", flags, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open root for %q: %w", hostPath, err)
+	}
+	if cleaned == "/" {
+		return os.NewFile(uintptr(dirFD), cleaned), nil
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(cleaned, "/"), "/") {
+		if part == "" {
+			continue
+		}
+		nextFD, err := unix.Openat(dirFD, part, flags, 0)
+		if err != nil {
+			isSymlink := errors.Is(err, unix.ELOOP)
+			if !isSymlink {
+				var st unix.Stat_t
+				if statErr := unix.Fstatat(dirFD, part, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil {
+					isSymlink = st.Mode&unix.S_IFMT == unix.S_IFLNK
+				}
+			}
+			_ = unix.Close(dirFD)
+			if isSymlink {
+				return nil, fmt.Errorf("source path %q traverses a symlink at %q", hostPath, part)
+			}
+			return nil, fmt.Errorf("open source path %q component %q: %w", hostPath, part, err)
+		}
+		_ = unix.Close(dirFD)
+		dirFD = nextFD
+	}
+	return os.NewFile(uintptr(dirFD), cleaned), nil
+}
+
 func bindHostDir(ctx context.Context, srcPath, bindDest string, readOnly bool) error {
+	source, err := openHostDirSource(srcPath)
+	if err != nil {
+		return fmt.Errorf("bind mount %s -> %s: %w", srcPath, bindDest, err)
+	}
+	defer source.Close()
+
+	// Mount through the open directory descriptor rather than the original
+	// path string so symlink replacement after the open cannot redirect or
+	// broaden the bind. /proc is mounted in the Cubelet host mount namespace.
+	mountSource := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), source.Fd())
+
 	mountCtx, cancel := context.WithTimeout(ctx, hostDirMountTimeout)
 	defer cancel()
 
-	if err := runHostDirCommand(mountCtx, hostDirMountBinary, "--rbind", srcPath, bindDest); err != nil {
+	if err := runHostDirCommand(mountCtx, hostDirMountBinary, "--rbind", mountSource, bindDest); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("bind mount %s -> %s timed out after %s: %w", srcPath, bindDest, hostDirMountTimeout, err)
 		}

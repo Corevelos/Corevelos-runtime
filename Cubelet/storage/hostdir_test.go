@@ -21,6 +21,17 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 )
 
+func assertHostDirMountCommand(t *testing.T, call []string, bindDest string) {
+	t.Helper()
+	if len(call) != 4 || call[0] != "/usr/bin/mount" || call[1] != "--rbind" || call[3] != bindDest {
+		t.Fatalf("unexpected bind command: got %q", strings.Join(call, " "))
+	}
+	wantPrefix := fmt.Sprintf("/proc/%d/fd/", os.Getpid())
+	if !strings.HasPrefix(call[2], wantPrefix) {
+		t.Fatalf("expected bind source under %q, got %q", wantPrefix, call[2])
+	}
+}
+
 func TestBindHostDirRW(t *testing.T) {
 	orig := runHostDirCommand
 	t.Cleanup(func() {
@@ -34,18 +45,15 @@ func TestBindHostDirRW(t *testing.T) {
 		return nil
 	}
 
-	if err := bindHostDir(context.Background(), "/host/path", "/bind/dest", false); err != nil {
+	src := t.TempDir()
+	if err := bindHostDir(context.Background(), src, "/bind/dest", false); err != nil {
 		t.Fatalf("bindHostDir returned error: %v", err)
 	}
 
 	if len(calls) != 1 {
 		t.Fatalf("expected 1 command, got %d", len(calls))
 	}
-	got := strings.Join(calls[0], " ")
-	want := "/usr/bin/mount --rbind /host/path /bind/dest"
-	if got != want {
-		t.Fatalf("unexpected command: got %q want %q", got, want)
-	}
+	assertHostDirMountCommand(t, calls[0], "/bind/dest")
 }
 
 func TestBindHostDirReadOnlyAddsRemount(t *testing.T) {
@@ -61,7 +69,8 @@ func TestBindHostDirReadOnlyAddsRemount(t *testing.T) {
 		return nil
 	}
 
-	if err := bindHostDir(context.Background(), "/host/path", "/bind/dest", true); err != nil {
+	src := t.TempDir()
+	if err := bindHostDir(context.Background(), src, "/bind/dest", true); err != nil {
 		t.Fatalf("bindHostDir returned error: %v", err)
 	}
 
@@ -69,11 +78,7 @@ func TestBindHostDirReadOnlyAddsRemount(t *testing.T) {
 		t.Fatalf("expected 2 commands, got %d", len(calls))
 	}
 
-	gotBind := strings.Join(calls[0], " ")
-	wantBind := "/usr/bin/mount --rbind /host/path /bind/dest"
-	if gotBind != wantBind {
-		t.Fatalf("unexpected bind command: got %q want %q", gotBind, wantBind)
-	}
+	assertHostDirMountCommand(t, calls[0], "/bind/dest")
 
 	gotRemount := strings.Join(calls[1], " ")
 	wantRemount := "/usr/bin/mount -o remount,bind,ro /bind/dest"
@@ -92,7 +97,7 @@ func TestBindHostDirTimeout(t *testing.T) {
 		return context.DeadlineExceeded
 	}
 
-	err := bindHostDir(context.Background(), "/host/path", "/bind/dest", false)
+	err := bindHostDir(context.Background(), t.TempDir(), "/bind/dest", false)
 	if err == nil {
 		t.Fatal("expected timeout error, got nil")
 	}
@@ -111,7 +116,7 @@ func TestBindHostDirCanceled(t *testing.T) {
 		return context.Canceled
 	}
 
-	err := bindHostDir(context.Background(), "/host/path", "/bind/dest", false)
+	err := bindHostDir(context.Background(), t.TempDir(), "/bind/dest", false)
 	if err == nil {
 		t.Fatal("expected canceled error, got nil")
 	}
@@ -133,7 +138,7 @@ func TestBindHostDirMountError(t *testing.T) {
 		return errors.New("mount failed")
 	}
 
-	err := bindHostDir(context.Background(), "/host/path", "/bind/dest", false)
+	err := bindHostDir(context.Background(), t.TempDir(), "/bind/dest", false)
 	if err == nil {
 		t.Fatal("expected mount error, got nil")
 	}
@@ -157,7 +162,7 @@ func TestBindHostDirReadOnlyRemountCanceled(t *testing.T) {
 		return context.Canceled
 	}
 
-	err := bindHostDir(context.Background(), "/host/path", "/bind/dest", true)
+	err := bindHostDir(context.Background(), t.TempDir(), "/bind/dest", true)
 	if err == nil {
 		t.Fatal("expected canceled remount error, got nil")
 	}
@@ -166,6 +171,79 @@ func TestBindHostDirReadOnlyRemountCanceled(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("did not expect timeout message, got %v", err)
+	}
+}
+
+func TestBindHostDirRejectsSymlinkSource(t *testing.T) {
+	orig := runHostDirCommand
+	t.Cleanup(func() {
+		runHostDirCommand = orig
+	})
+	called := false
+	runHostDirCommand = func(ctx context.Context, name string, args ...string) error {
+		called = true
+		return nil
+	}
+
+	root := t.TempDir()
+	outside := t.TempDir()
+	link := filepath.Join(root, "escape")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	err := bindHostDir(context.Background(), link, "/bind/dest", false)
+	if err == nil {
+		t.Fatal("expected symlink source error, got nil")
+	}
+	if called {
+		t.Fatal("mount command must not run for symlink source")
+	}
+	if !strings.Contains(err.Error(), "bind mount") || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected bind mount symlink error, got %v", err)
+	}
+}
+
+func TestBindHostDirRejectsSymlinkParent(t *testing.T) {
+	orig := runHostDirCommand
+	t.Cleanup(func() {
+		runHostDirCommand = orig
+	})
+	called := false
+	runHostDirCommand = func(ctx context.Context, name string, args ...string) error {
+		called = true
+		return nil
+	}
+
+	root := t.TempDir()
+	outside := t.TempDir()
+	sub := filepath.Join(outside, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	err := bindHostDir(context.Background(), filepath.Join(root, "escape", "sub"), "/bind/dest", false)
+	if err == nil {
+		t.Fatal("expected symlink parent error, got nil")
+	}
+	if called {
+		t.Fatal("mount command must not run when a parent component is a symlink")
+	}
+	if !strings.Contains(err.Error(), "bind mount") || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected bind mount symlink error, got %v", err)
+	}
+}
+
+func TestOpenHostDirSourceRejectsNonDirectory(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	if _, err := openHostDirSource(file); err == nil {
+		t.Fatal("expected non-directory source error, got nil")
 	}
 }
 

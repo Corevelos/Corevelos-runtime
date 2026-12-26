@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -201,18 +202,91 @@ func ensureHostDirVolumeMount(container *types.Container, name string, option Ho
 }
 
 // validateHostPath checks that hostPath falls under one of the configured
-// allowed prefixes (see config.GetAllowedHostMountPrefixes). It resolves
-// ".." to prevent path-traversal bypasses and returns the cleaned path.
+// allowed prefixes (see config.GetAllowedHostMountPrefixes). It cleans ".."
+// and resolves symlinks in the existing portion of the path so a symlink
+// placed under an allowed directory cannot redirect a host-mount outside that
+// directory (for example to "/"). Returns the resolved path.
 func validateHostPath(hostPath string) (string, error) {
-	allowedPrefixes := config.GetAllowedHostMountPrefixes()
+	return validateHostPathWithPrefixes(hostPath, config.GetAllowedHostMountPrefixes())
+}
+
+func validateHostPathWithPrefixes(hostPath string, allowedPrefixes []string) (string, error) {
 	cleaned := filepath.Clean(hostPath)
-	check := cleaned + "/"
+	if !filepath.IsAbs(cleaned) {
+		return "", fmt.Errorf("hostPath %q must be absolute and within an allowed mount prefix", hostPath)
+	}
+	// Compare against both the configured prefix and its symlink-resolved
+	// location, so an operator-configured prefix that is itself a mount/symlink
+	// continues to work without allowing a symlink *inside* it to escape.
+	effectivePrefixes := make([]string, 0, len(allowedPrefixes)*2)
 	for _, prefix := range allowedPrefixes {
-		if strings.HasPrefix(check, prefix) {
-			return cleaned, nil
+		normalized := prefix
+		if !strings.HasSuffix(normalized, "/") {
+			normalized += "/"
+		}
+		effectivePrefixes = append(effectivePrefixes, normalized)
+		base := strings.TrimSuffix(normalized, "/")
+		if base == "" {
+			base = "/"
+		}
+		if resolved, err := filepath.EvalSymlinks(base); err == nil {
+			resolved = filepath.Clean(resolved)
+			if resolved == "/" {
+				effectivePrefixes = append(effectivePrefixes, "/")
+			} else {
+				effectivePrefixes = append(effectivePrefixes, resolved+"/")
+			}
 		}
 	}
-	return "", fmt.Errorf("hostPath %q is not within an allowed mount prefix", hostPath)
+	isAllowed := func(candidate string) bool {
+		check := candidate + "/"
+		for _, prefix := range effectivePrefixes {
+			if strings.HasPrefix(check, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	if !isAllowed(cleaned) {
+		return "", fmt.Errorf("hostPath %q is not within an allowed mount prefix", hostPath)
+	}
+
+	// Resolve symlinks on the deepest existing ancestor. Keeping a lexical
+	// fallback for components that do not exist yet preserves validation of
+	// paths Cubelet will create while still catching existing symlinked
+	// ancestors that point out of the allowed prefix.
+	resolved, err := resolveHostPathSymlinks(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("hostPath %q could not be resolved (possible symlink escape): %w", hostPath, err)
+	}
+	resolved = filepath.Clean(resolved)
+	if !isAllowed(resolved) {
+		return "", fmt.Errorf("hostPath %q resolves through a symlink to %q, which is outside the allowed mount prefix", hostPath, resolved)
+	}
+	return resolved, nil
+}
+
+func resolveHostPathSymlinks(cleaned string) (string, error) {
+	var missing []string
+	current := cleaned
+	for {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return resolved, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return cleaned, nil
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
+	}
 }
 
 const (
