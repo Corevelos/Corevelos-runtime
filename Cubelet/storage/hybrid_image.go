@@ -154,8 +154,13 @@ func isCubestorImportConflictError(err error) bool {
 // waitSharedVolumeFull polls infoOverlay while a concurrent peer import is
 // streaming the shared object. Returns nil once FULL, ErrCowObjectMissing if
 // the peer cleaned up a failed import, or the underlying hard/timeout error.
+// Waiting on a peer import uses importTimeout, matching the bound that import
+// itself runs under.
 func (s *HybridStore) waitSharedVolumeFull(ctx context.Context, name string) error {
-	waitLimit := s.syncTimeout
+	waitLimit := s.importTimeout
+	if waitLimit <= 0 {
+		waitLimit = s.syncTimeout
+	}
 	if waitLimit <= 0 {
 		waitLimit = cubestorImportWaitMaxDuration
 	}

@@ -229,6 +229,12 @@ type CowCubestorUserConfig struct {
 	// default; a non-zero value replaces it (raising or lowering it) without
 	// touching CommandTimeoutMS.
 	SyncTimeoutMS uint64 `toml:"sync_timeout_ms"`
+	// ImportTimeoutMS overrides the bound for `cubestorcli import` alone,
+	// which streams a complete image into the shared baseline and local
+	// overlay. Zero uses the 20 minute default; a non-zero value replaces it
+	// (raising or lowering it) without touching CommandTimeoutMS or
+	// SyncTimeoutMS.
+	ImportTimeoutMS uint64 `toml:"import_timeout_ms"`
 	// VerifyCRC enables per-page CRC32C checksums by passing --verify to
 	// `cubestorcli create`. Defaults to false.
 	VerifyCRC           bool   `toml:"verify_crc"`

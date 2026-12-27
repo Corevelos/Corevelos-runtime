@@ -838,6 +838,13 @@ func TestNewCubestorStoreDefaultsToLocalAndMountedShared(t *testing.T) {
 	if checked != store.sharedDir {
 		t.Fatalf("checked mount=%q, want %q", checked, store.sharedDir)
 	}
+	if store.timeout != defaultCubestorTimeout ||
+		store.syncTimeout != defaultCubestorSyncTimeout ||
+		store.importTimeout != defaultCubestorImportTimeout {
+		t.Fatalf("default timeouts metadata=%v sync=%v import=%v, want %v/%v/%v",
+			store.timeout, store.syncTimeout, store.importTimeout,
+			defaultCubestorTimeout, defaultCubestorSyncTimeout, defaultCubestorImportTimeout)
+	}
 }
 
 func TestNewCubestorStoreChecksExplicitSharedDirMount(t *testing.T) {
@@ -953,7 +960,8 @@ func TestCubestorSyncUsesItsOwnTimeout(t *testing.T) {
 }
 
 // TestCubestorTimeoutDefaults asserts the shipped defaults: a tight bound for
-// metadata commands, a minutes-scale bound for publishes.
+// metadata commands, a minutes-scale bound for publishes, and a longer bound
+// for complete-image imports.
 func TestCubestorTimeoutDefaults(t *testing.T) {
 	if defaultCubestorTimeout != 30*time.Second {
 		t.Fatalf("defaultCubestorTimeout=%v, want 30s", defaultCubestorTimeout)
@@ -961,8 +969,93 @@ func TestCubestorTimeoutDefaults(t *testing.T) {
 	if defaultCubestorSyncTimeout != 5*time.Minute {
 		t.Fatalf("defaultCubestorSyncTimeout=%v, want 5m", defaultCubestorSyncTimeout)
 	}
+	if defaultCubestorImportTimeout != 20*time.Minute {
+		t.Fatalf("defaultCubestorImportTimeout=%v, want 20m", defaultCubestorImportTimeout)
+	}
 	if defaultCubestorSyncTimeout <= defaultCubestorTimeout {
 		t.Fatal("sync timeout must exceed the metadata timeout")
+	}
+	if defaultCubestorImportTimeout <= defaultCubestorSyncTimeout {
+		t.Fatal("import timeout must exceed the sync timeout")
+	}
+}
+
+// TestCubestorImportUsesItsOwnTimeout pins that `import` streams a complete
+// image into the shared baseline under importTimeout, without relaxing the
+// metadata or `sync` bounds.
+func TestCubestorImportUsesItsOwnTimeout(t *testing.T) {
+	store, _ := newFakeCubestorStore(t)
+	store.syncTimeout = 5 * time.Minute
+	store.importTimeout = 20 * time.Minute
+
+	if got := store.commandTimeout([]string{"import", "--file", "/tmp/img.ext4", "--name", "img-1"}); got != 20*time.Minute {
+		t.Fatalf("import timeout=%v, want %v", got, 20*time.Minute)
+	}
+	if got := store.commandTimeout([]string{"sync", "--name", "x"}); got != 5*time.Minute {
+		t.Fatalf("sync timeout=%v, want %v", got, 5*time.Minute)
+	}
+	for _, args := range [][]string{
+		{"create", "--size", "4096"},
+		{"attach", "--name", "x"},
+		{"info", "--name", "x"},
+		{},
+	} {
+		if got := store.commandTimeout(args); got != store.timeout {
+			t.Fatalf("%v timeout=%v, want %v", args, got, store.timeout)
+		}
+	}
+	// A store literal without importTimeout keeps the old shared bound
+	// instead of silently dropping the timeout.
+	legacy := &HybridStore{timeout: time.Second, syncTimeout: 5 * time.Minute}
+	if got := legacy.commandTimeout([]string{"import", "--name", "img-1"}); got != 5*time.Minute {
+		t.Fatalf("legacy import timeout=%v, want %v", got, 5*time.Minute)
+	}
+}
+
+// TestCubestorTimeoutConfig pins the toml overrides for all three bounds,
+// including the dedicated import_timeout_ms key.
+func TestCubestorTimeoutConfig(t *testing.T) {
+	root := t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := checkJFSMount
+	t.Cleanup(func() { checkJFSMount = previous })
+	checkJFSMount = func(string) error { return nil }
+
+	store, err := newCubestorStore(&Config{
+		DataPath: root,
+		Cow: CowInlineConfig{
+			Cubestor: CowCubestorUserConfig{
+				Enable:           true,
+				CubestorCLIPath:  executable,
+				CommandTimeoutMS: 45000,
+				SyncTimeoutMS:    360000,
+				ImportTimeoutMS:  1500000,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.timeout != 45*time.Second {
+		t.Fatalf("timeout=%v, want 45s", store.timeout)
+	}
+	if store.syncTimeout != 6*time.Minute {
+		t.Fatalf("syncTimeout=%v, want 6m", store.syncTimeout)
+	}
+	if store.importTimeout != 25*time.Minute {
+		t.Fatalf("importTimeout=%v, want 25m", store.importTimeout)
+	}
+	if got := store.commandTimeout([]string{"import", "--name", "img-1"}); got != 25*time.Minute {
+		t.Fatalf("import command timeout=%v, want 25m", got)
+	}
+	if got := store.commandTimeout([]string{"sync", "--name", "x"}); got != 6*time.Minute {
+		t.Fatalf("sync command timeout=%v, want 6m", got)
+	}
+	if got := store.commandTimeout([]string{"info", "--name", "x"}); got != 45*time.Second {
+		t.Fatalf("info command timeout=%v, want 45s", got)
 	}
 }
 

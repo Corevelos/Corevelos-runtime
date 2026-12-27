@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEnsureSharedImageVolumeImportsAlignsAndPassesVerify(t *testing.T) {
@@ -393,9 +394,42 @@ func TestAttachSharedImageVolumeLocalPolicyFlags(t *testing.T) {
 	}
 }
 
-func TestImportCommandUsesSyncTimeout(t *testing.T) {
-	s := &HybridStore{timeout: 10, syncTimeout: 99}
-	if got := s.commandTimeout([]string{"import", "--name", "img-1"}); got != 99 {
-		t.Fatalf("import timeout = %v, want %v", got, fmt.Sprint(99))
+func TestCubestorImportCommandUsesImportTimeout(t *testing.T) {
+	s := &HybridStore{timeout: 10, syncTimeout: 99, importTimeout: 123}
+	if got := s.commandTimeout([]string{"import", "--name", "img-1"}); got != 123 {
+		t.Fatalf("import timeout = %v, want %v", got, fmt.Sprint(123))
+	}
+	if got := s.commandTimeout([]string{"sync", "--name", "img-1"}); got != 99 {
+		t.Fatalf("sync timeout = %v, want %v", got, fmt.Sprint(99))
+	}
+}
+
+// waitSharedVolumeFull waits on a peer import, so its deadline must follow
+// importTimeout, not the shorter (and unrelated) sync timeout.
+func TestCubestorImportWaitUsesImportTimeout(t *testing.T) {
+	store, _ := newFakeCubestorStore(t)
+	store.syncTimeout = time.Hour
+	store.importTimeout = 30 * time.Millisecond
+	if err := os.WriteFile(filepath.Join(store.sharedDir, "img-rfs-wait"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origRun := store.run
+	store.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		bare := cubestorTestArgs(args)
+		if len(bare) > 0 && bare[0] == "info" {
+			return cubestorTestJSONError(cubestorErrVolumeCorrupt, "info", "cubestor image byte order does not match this host"), errors.New("exit status 1")
+		}
+		return origRun(ctx, name, args...)
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := store.waitSharedVolumeFull(ctx, "img-rfs-wait")
+	if err == nil {
+		t.Fatal("waitSharedVolumeFull succeeded while info still reported an in-progress header")
+	}
+	elapsed := time.Since(start)
+	if elapsed < 200*time.Millisecond || elapsed >= time.Second || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waitSharedVolumeFull ignored importTimeout: err=%v elapsed=%v", err, elapsed)
 	}
 }

@@ -38,6 +38,13 @@ const (
 	// the object-storage bandwidth -- minutes, not seconds. Sharing the 30s
 	// default would abort healthy publishes and leave remote_status stuck.
 	defaultCubestorSyncTimeout = 5 * time.Minute
+	// defaultCubestorImportTimeout bounds `import`. Unlike `sync`, import
+	// streams a complete image (template ext4/rootfs files are multiple GiB)
+	// into both the shared JuiceFS baseline and the node-local overlay, so its
+	// duration scales with image size and object-storage upload bandwidth. The
+	// 5 minute sync bound aborts healthy template image imports (`signal:
+	// killed`), so imports get their own minutes-scale bound.
+	defaultCubestorImportTimeout = 20 * time.Minute
 
 	cubestorCLIErrorVersion = 1
 
@@ -177,8 +184,12 @@ type HybridStore struct {
 	// from timeout: publishing copies dirty pages to object storage and takes
 	// minutes, while metadata commands must fail fast.
 	syncTimeout time.Duration
-	verifyCRC   bool
-	run         cubestorCommandRunner
+	// importTimeout bounds `import` separately from syncTimeout and timeout:
+	// streaming a multi-GiB image into the shared baseline takes minutes and
+	// must not be misclassified as a wedged metadata call or a slow publish.
+	importTimeout time.Duration
+	verifyCRC     bool
+	run           cubestorCommandRunner
 
 	memory *memoryDevices
 
@@ -344,6 +355,10 @@ func newCubestorStore(cfg *Config) (*HybridStore, error) {
 	if h.SyncTimeoutMS > 0 {
 		syncTimeout = time.Duration(h.SyncTimeoutMS) * time.Millisecond
 	}
+	importTimeout := defaultCubestorImportTimeout
+	if h.ImportTimeoutMS > 0 {
+		importTimeout = time.Duration(h.ImportTimeoutMS) * time.Millisecond
+	}
 	store := &HybridStore{
 		cubestorCLIPath: resolved,
 		configPath:      configPath,
@@ -354,6 +369,7 @@ func newCubestorStore(cfg *Config) (*HybridStore, error) {
 		sharedDir:       filepath.Clean(sharedDir),
 		timeout:         timeout,
 		syncTimeout:     syncTimeout,
+		importTimeout:   importTimeout,
 		verifyCRC:       h.VerifyCRC,
 		run:             runCubestorCommand,
 		ownedDevice:     make(map[string]string),
@@ -381,11 +397,23 @@ func (s *HybridStore) Name() string {
 }
 
 // commandTimeout picks the bound for one cubestorcli invocation. `sync` merges
-// the local overlay into the shared image and is bounded by syncTimeout; every
-// other verb is a local metadata operation bounded by timeout.
+// the local overlay into the shared image and is bounded by syncTimeout;
+// `import` streams a complete image into the shared baseline and is bounded by
+// importTimeout; every other verb is a local metadata operation bounded by
+// timeout.
 func (s *HybridStore) commandTimeout(args []string) time.Duration {
-	if len(args) > 0 && (args[0] == "sync" || args[0] == "import") {
-		return s.syncTimeout
+	if len(args) > 0 {
+		switch args[0] {
+		case "sync":
+			return s.syncTimeout
+		case "import":
+			if s.importTimeout > 0 {
+				return s.importTimeout
+			}
+			// Stores built without importTimeout (tests, legacy literals) keep
+			// the previous shared bound rather than dropping the timeout.
+			return s.syncTimeout
+		}
 	}
 	return s.timeout
 }
