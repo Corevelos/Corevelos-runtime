@@ -11,9 +11,6 @@
 </p>
 
 <p>
-  <a href="https://github.com/Corevelos/Corevelos-runtime/stargazers">
-    <img src="https://img.shields.io/github/stars/Corevelos/Corevelos-runtime?style=social" alt="Star Corevelos-runtime on GitHub" />
-  </a>
   <a href="https://github.com/Corevelos/Corevelos-runtime/issues">
     <img src="https://img.shields.io/github/issues/Corevelos/Corevelos-runtime" alt="GitHub Issues" />
   </a>
@@ -38,7 +35,7 @@
 
 </div>
 
-> ⭐ **[Star this repo](https://github.com/Corevelos/Corevelos-runtime/stargazers) to show your support**—and help shape the project by [reporting issues](https://github.com/Corevelos/Corevelos-runtime/issues), opening PRs, or [contributing](./CONTRIBUTING.md).
+> Help shape the project by [reporting issues](https://github.com/Corevelos/Corevelos-runtime/issues), opening PRs, or [contributing](./CONTRIBUTING.md).
 
 ---
 
@@ -73,7 +70,7 @@ Upstream CubeSandbox is a fast, capable MicroVM engine, while running a producti
 | **E2B-Compatible Surface** | Compatible REST and proxy layers (`CubeAPI` & `CubeProxy`), drop-in SDK adapters, and Kubernetes/bare-metal/PVM deployment tooling. |
 
 > [!NOTE]
-> **Development Focus on `main`:** Upstream runtime features above are inherited from CubeSandbox (`v0.8+` on `master`). Real-time multi-tenant metering APIs, measured storage reporting, and CloudEvents lifecycle streams are actively engineered on `main`. Watch releases or **star the repository** to follow updates as they land.
+> **Development Focus on `main`:** Upstream runtime features above are inherited from CubeSandbox (`v0.8+` on `master`). Real-time multi-tenant metering APIs, measured storage reporting, and CloudEvents lifecycle streams are developed on `main`. Check the repository releases for stable tags and updates.
 
 ---
 
